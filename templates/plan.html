@@ -2,16 +2,18 @@
 <html lang="en">
 <head>
 {{template "head"}}
+<meta name="application-name" content="taskboard">
 {{template "tabs"}}
 <title>{{.Task.Key}} plan</title>
+<link rel="icon" href="/static/plan.svg" type="image/svg+xml">
 </head>
 <body class="doc">
 <header>
   <nav>
     <a href="/#i={{.Task.Key}}">Back to board</a>
-    <a href="{{.Task.JiraURL}}" target="{{.Task.JiraURL}}" data-tab>Jira</a>
-    {{with .Task.PR}}<a href="{{.URL}}" target="{{.URL}}" data-tab>PR #{{.Number}}</a>{{end}}
-    {{with .Task.Plan.GitHubURL}}<a href="{{.}}" target="{{.}}" data-tab>Plan on GitHub</a>{{end}}
+    <a href="{{.Task.JiraURL}}" target="{{.Task.JiraURL}}" data-tab data-group="{{.Task.Key}}">Jira</a>
+    {{with .Task.PR}}<a href="{{.URL}}" target="{{.URL}}" data-tab data-group="{{$.Task.Key}}">PR #{{.Number}}</a>{{end}}
+    {{with .Task.Plan.GitHubURL}}<a href="{{.}}" target="{{.}}" data-tab data-group="{{$.Task.Key}}">Plan on GitHub</a>{{end}}
   </nav>
   <button class="theme" type="button" title="Theme" aria-label="Change theme">
     <svg class="t-auto" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>
@@ -19,8 +21,23 @@
     <svg class="t-dark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 13a8 8 0 1 1-9.99-9.99A6.5 6.5 0 0 0 21 13z"/></svg>
   </button>
 </header>
-<h1>{{.Task.Key}} {{.Task.Summary}}</h1>
-<p class="path">{{.Task.Plan.Path}}{{if .Task.Plan.Approved}} (approved){{end}}</p>
-<pre>{{.Content}}</pre>
+<p class="title">{{.Task.Key}} {{.Task.Summary}}</p>
+<p class="path">{{.Task.Plan.Path}}</p>
+<p class="meta">{{if .Task.Plan.Approved}}<span class="status ok">{{.Status}}</span>{{else}}<span class="status needs" title="Shows as Plan needs review on the board">{{or .Status "no status"}}, needs review</span>{{if .CanAct}}<button id="approve" type="button" title="Sets status: approved in the plan's front matter">Approve</button>{{end}}{{end}}
+  {{range .FrontMatter}}{{if ne .Key "status"}}<span>{{.Key}}: {{.Value}}</span>{{end}}{{end}}</p>
+<article>{{.Content}}</article>
+{{if and .CanAct (not .Task.Plan.Approved)}}
+{{template "actions"}}
+<script>
+const approveButton = document.getElementById("approve");
+approveButton.addEventListener("click", async () => {
+  approveButton.disabled = true;
+  const r = await post("/approve/" + encodeURIComponent({{.Task.Key}}), { hash: {{.Hash}} });
+  if (r.ok) return location.reload();
+  approveButton.disabled = false;
+  showError("Could not approve the plan", typeof r.body === "string" ? r.body : "");
+});
+</script>
+{{end}}
 </body>
 </html>

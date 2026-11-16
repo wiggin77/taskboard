@@ -2,7 +2,11 @@
 <html lang="en">
 <head>
 {{template "head"}}
+<meta name="application-name" content="taskboard">
+{{template "tabs"}}
+{{template "extensioninstall"}}
 <title>taskboard settings</title>
+<link rel="icon" href="/static/board.svg" type="image/svg+xml">
 </head>
 <body class="shell">
 <div class="app">
@@ -20,15 +24,15 @@
 <form id="settings" class="s-inner" autocomplete="off">
 <section class="s-sec" data-sec="sync" data-title="Sync" data-icon="sync">
   <h2>Sync</h2>
-  <p class="desc">Control how often the board refreshes from GitHub and Jira. The board is on screen while any browser tab is showing it, and for 15 minutes after. Use durations like 90s, 2m or 1h.</p>
-  <div class="field"><div><label class="flabel" for="poll_interval">Refresh while on screen</label><p class="hint">At least 10s.</p></div>
-    <div><input class="in short" id="poll_interval" name="poll_interval" required placeholder="e.g. 2m" value="{{.PollInterval}}"></div></div>
-  <div class="field"><div><label class="flabel" for="idle_poll_interval">Refresh while off screen</label><p class="hint">0 turns it off, and showing the board again refreshes right away. Otherwise at least the on-screen interval.</p></div>
-    <div><input class="in short" id="idle_poll_interval" name="idle_poll_interval" placeholder="0" value="{{.IdlePollInterval}}"></div></div>
+  <p class="desc">Control how often the board refreshes from GitHub and Jira. The board is on screen while any browser tab is showing it, and for 90 seconds after. A closed tab, a background tab or a minimized window is off screen. Use durations like 90s, 5m or 1h. The Refresh button on the board refreshes at any time.</p>
+  <div class="field"><div><div class="flabel" id="autoLabel">Refresh automatically</div><p class="hint">While the board is on screen, and as soon as it is shown again if the data is older than the interval. Never while it is off screen. When off, the board refreshes only when you press Refresh, start, stop or clean up a session, or save settings.</p></div>
+    <div class="suffix"><button type="button" class="switch" id="auto_refresh" role="switch" aria-checked="{{not .ManualRefresh}}" aria-labelledby="autoLabel"></button><span class="none" id="auto-text">{{if .ManualRefresh}}Off{{else}}On{{end}}</span></div></div>
+  <div class="field"><div><label class="flabel" for="poll_interval">Refresh interval</label><p class="hint">How often to refresh automatically. At least 1m.</p></div>
+    <div><input class="in short" id="poll_interval" name="poll_interval" required placeholder="e.g. 5m" value="{{.PollInterval}}"></div></div>
   <div class="field"><div><label class="flabel" for="refresh_timeout">Refresh time limit</label><p class="hint">A refresh still running after this is cut short and reports the sources it missed.</p></div>
     <div><input class="in short" id="refresh_timeout" name="refresh_timeout" required placeholder="e.g. 5m" value="{{.RefreshTimeout}}"></div></div>
-  <div class="field"><div><label class="flabel" for="merged_pr_limit">Merged PRs to check per repo</label><p class="hint">Recent merged PRs checked for a ticket that still needs closing. Default is 20.</p></div>
-    <div><input class="in short" id="merged_pr_limit" name="merged_pr_limit" type="number" min="1" required value="{{.MergedPRLimit}}"></div></div>
+  <div class="field"><div><label class="flabel" for="merged_pr_days">Days of merged PRs to check</label><p class="hint">PRs merged this recently are checked for a ticket that still needs closing. Default is 90.</p></div>
+    <div class="suffix"><input class="in short" id="merged_pr_days" name="merged_pr_days" type="number" min="1" required value="{{.MergedPRDays}}"><span class="none">days</span></div></div>
   <div class="field"><div><label class="flabel" for="done_days">Days to keep finished tasks</label><p class="hint">Tasks whose PR merged or ticket was resolved this recently stay under Done. Default is 30.</p></div>
     <div class="suffix"><input class="in short" id="done_days" name="done_days" type="number" min="1" required value="{{.DoneDays}}"><span class="none">days</span></div></div>
 </section>
@@ -38,6 +42,8 @@
   <p class="desc">Choose which Jira tickets appear as tasks. Tickets are read through acli, as whoever it is logged in as.</p>
   <div class="field"><div><label class="flabel" for="jira.base_url">Site URL</label><p class="hint">Only used to build ticket links.</p></div>
     <div><input class="in" id="jira.base_url" name="jira.base_url" type="url" required placeholder="e.g. https://yourcompany.atlassian.net" value="{{.Jira.BaseURL}}"></div></div>
+  <div class="field"><div><label class="flabel" for="jira.done_jql">Finished tickets to show (JQL)</label><p class="hint">Which resolved tickets are yours. Taskboard adds the Done status and the days-to-keep window, so leave those and ORDER BY out.</p></div>
+    <div><textarea class="in mono" id="jira.done_jql" name="jira.done_jql" rows="2" spellcheck="false" placeholder="assignee = currentUser()">{{.Jira.DoneJQL}}</textarea></div></div>
   <div class="field"><div><label class="flabel" for="project_keys">Project keys</label><p class="hint">Comma separated. A key like MM-1234 in a branch name, PR title, plan file name or tmux window name ties it to that ticket.</p></div>
     <div><input class="in mono" id="project_keys" name="project_keys" required placeholder="e.g. MM, PLUG" value="{{join .ProjectKeys ", "}}"></div></div>
   <div class="field"><div><label class="flabel" for="jira.jql">Tickets to show (JQL)</label><p class="hint">Tickets matching this query always appear. Tickets named by a PR, worktree or session appear even if it misses them.</p></div>
@@ -53,9 +59,11 @@
 
 <section class="s-sec" data-sec="repos" data-title="Repositories" data-icon="git" id="repos">
   <h2>Repositories</h2>
-  <p class="desc">Your PRs in these repos become tasks; PRs elsewhere go under Other repos. With a local checkout, the board also shows its worktrees and the plan files in each worktree's plans folder (default is 'plans'), with the ticket key anywhere in the file name, like MM-1234.md or 2026-10-07-MM-1234-sync.md.</p>
+  <p class="desc">Your PRs in these repos, and PRs assigned to you there, become tasks; PRs elsewhere go under Other repos. With a local checkout, the board also shows its worktrees and the plan files in each worktree's plans folder (default is 'plans'), with the ticket key anywhere in the file name, like MM-1234.md or 2026-10-07-MM-1234-sync.md.</p>
   <div class="field"><div><label class="flabel" for="repos_dir">Repos folder</label><p class="hint">Full path, or starting with ~/ for your home folder. A repo's local checkout without a leading / or ~/ is inside this folder. Default is ~/src.</p></div>
     <div><input class="in mono" id="repos_dir" name="repos_dir" placeholder="~/src" value="{{shortHome .ReposDir}}"></div></div>
+  <div class="field"><div><label class="flabel" for="github.ignore_assigned_authors">Skip assigned PRs from</label><p class="hint">Comma separated GitHub logins, or app/name for apps. PRs these accounts open and assign to you, such as automated cherry-picks of your PRs, don't become tasks.</p></div>
+    <div><input class="in mono" id="github.ignore_assigned_authors" name="github.ignore_assigned_authors" placeholder="e.g. mattermost-build" value="{{join .GitHub.IgnoreAssignedAuthors ", "}}"></div></div>
   {{range .Repos}}{{template "repo" (repoRow $.Config .)}}{{end}}
   <button class="btn add-row" type="button" id="add-repo">+ Add repository</button>
 </section>

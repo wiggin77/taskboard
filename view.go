@@ -94,6 +94,8 @@ type viewState struct {
 	Updated    string      `json:"updated"`
 	Refreshing bool        `json:"refreshing"`
 	Errors     []string    `json:"errors,omitempty"`
+	Notices    []string    `json:"notices,omitempty"`
+	AsOf       []string    `json:"asOf,omitempty"`
 	CanAct     bool        `json:"canAct"`
 	Native     bool        `json:"native"`
 	Embed      bool        `json:"embed"`
@@ -210,7 +212,7 @@ func buildState(snap Snapshot, cfg *Config, ab abilities, highlights []string, r
 		epics[g.Task.Key] = g
 	}
 	st := viewState{
-		Version: snap.Version, Updated: timeKey(snap.Updated), Refreshing: refreshing, Errors: snap.Errors,
+		Version: snap.Version, Updated: timeKey(snap.Updated), Refreshing: refreshing, Errors: snap.Errors, Notices: snap.Notices, AsOf: snap.AsOf,
 		CanAct: ab.CanAct, Native: ab.Native, Embed: cfg.EmbedSourcePages, Stations: stations,
 		Highlights: highlights, Groups: []viewGroup{}, Items: []viewItem{},
 	}

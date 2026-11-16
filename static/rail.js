@@ -54,6 +54,7 @@ const RAIL_ICONS = {
   "other-repos": svg('<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7M18 10.5c0 4-6 3-11 6"/>', 22),
   done: svg('<circle cx="12" cy="12" r="9"/><path d="m8 12.5 3 3 5-6"/>', 22),
   settings: svg('<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>', 22),
+  puzzle: svg('<path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>', 22),
   expand: svg('<path d="m13 17 5-5-5-5M6 17l5-5-5-5"/>', 22),
   collapse: svg('<path d="m11 17-5-5 5-5M18 17l-5-5 5-5"/>', 22),
 };
@@ -74,6 +75,7 @@ function renderRail(nav, { groups, highlighted, active, settings }) {
     ${groups.map(g => entry(g.id, g.name, g.count, g.tone === "needs")).join("")}
     ${highlighted ? entry("highlighted", "Highlighted", highlighted) : ""}
     <div class="grow"></div><div class="sep"></div>
+    <a class="nav get-extension" href="/extension" aria-label="Get the tab groups extension" title="Get the tab groups extension">${RAIL_ICONS.puzzle}<span class="lbl">Tab groups extension</span><span class="tip">Tab groups extension</span></a>
     ${settings ? `<a class="nav" href="/settings" ${active === "settings" ? 'aria-current="page"' : ""} aria-label="Settings">${RAIL_ICONS.settings}<span class="lbl">Settings</span><span class="tip">Settings</span></a>` : ""}
     <button type="button" class="nav theme" title="Theme" aria-label="Change theme">${THEME_ICON}<span class="lbl" data-theme-label></span><span class="tip" data-theme-label></span></button>`;
   nav.querySelector("#railToggle").onclick = () => {

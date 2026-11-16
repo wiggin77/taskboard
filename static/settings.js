@@ -86,13 +86,16 @@ for (const section of [$("#repos"), $("#orgs")]) {
 }
 
 /* Appearance */
+for (const [sw, text] of [["#embed_source_pages", "#emb-text"], ["#auto_refresh", "#auto-text"]]) {
+  const el = $(sw);
+  el.addEventListener("click", () => {
+    const on = el.getAttribute("aria-checked") !== "true";
+    el.setAttribute("aria-checked", on);
+    $(text).textContent = on ? "On" : "Off";
+    markDirty();
+  });
+}
 const embed = $("#embed_source_pages");
-embed.addEventListener("click", () => {
-  const on = embed.getAttribute("aria-checked") !== "true";
-  embed.setAttribute("aria-checked", on);
-  $("#emb-text").textContent = on ? "On" : "Off";
-  markDirty();
-});
 const THEMES = [["auto", "Auto", ICONS.autoS], ["light", "Light", ICONS.sunS], ["dark", "Dark", ICONS.moonS]];
 function drawThemes() {
   const cur = window.taskboardTheme.get();
@@ -116,10 +119,10 @@ function buildConfig() {
     tls_dir: val("tls_dir"),
     revoked_certs: lines("revoked_certs"),
     poll_interval: val("poll_interval"),
-    idle_poll_interval: val("idle_poll_interval") || "0s",
+    manual_refresh: $("#auto_refresh").getAttribute("aria-checked") !== "true",
     refresh_timeout: val("refresh_timeout"),
     project_keys: val("project_keys").split(/[\s,]+/).filter(Boolean),
-    merged_pr_limit: Number(val("merged_pr_limit")),
+    merged_pr_days: Number(val("merged_pr_days")),
     done_days: Number(val("done_days")),
     attach_command: lines("attach_command"),
     agent_command: val("agent_command"),
@@ -129,8 +132,11 @@ function buildConfig() {
     worktree_dir: val("worktree_dir"),
     worktree_links: lines("worktree_links"),
     embed_source_pages: embed.getAttribute("aria-checked") === "true",
-    github: { organizations: $$("#orgs .org:not(.removed) [data-field=name]").map(i => i.value.trim()).filter(Boolean) },
-    jira: { base_url: val("jira.base_url"), jql: val("jira.jql") },
+    github: {
+      organizations: $$("#orgs .org:not(.removed) [data-field=name]").map(i => i.value.trim()).filter(Boolean),
+      ignore_assigned_authors: val("github.ignore_assigned_authors").split(/[\s,]+/).filter(Boolean),
+    },
+    jira: { base_url: val("jira.base_url"), jql: val("jira.jql"), done_jql: val("jira.done_jql") },
     repos: $$("#repos .repo:not(.removed)").map(row => {
       const f = n => row.querySelector(`[data-field=${n}]`).value.trim();
       return { name: f("name"), path: f("path"), plans_dir: f("plans_dir"), base_branch: f("base_branch") };

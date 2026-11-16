@@ -137,9 +137,12 @@ const markBtn = it => S.canAct
   : "";
 const card = (title, body) => `<div class="card"><h3>${title}</h3><div class="body">${body}</div></div>`;
 const kv = rows => `<dl class="kv">${rows.filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
-const ext = (url, label, cls = "") => {
+/* The tab groups extension opens a link with data-group in the browser tab group of that ticket. Links in the
+   detail pane belong to the open item's group unless the call names another. */
+let linkGroup = "";
+const ext = (url, label, cls = "", group = linkGroup) => {
   const u = safeURL(url);
-  return u ? `<a class="${cls}" href="${esc(u)}" target="${esc(u)}" data-tab>${label}</a>` : label;
+  return u ? `<a class="${cls}" href="${esc(u)}" target="${esc(u)}" data-tab${group ? ` data-group="${esc(group)}"` : ""}>${label}</a>` : label;
 };
 const initials = n => String(n ?? "").split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join("");
 const person = n => n ? `<span class="avatar">${esc(initials(n))}</span>${esc(n)}` : "";
@@ -160,6 +163,13 @@ function drawStatus() {
   for (const [u, b] of [["#updated", "#refresh"], ["#updated2", "#refresh2"]]) {
     const el = $(u);
     el.textContent = S.updated ? "Updated " + timeFormat.format(new Date(S.updated)) + (refreshing ? ", refreshing" : "") : "Loading. The first refresh is running.";
+    if (S.asOf?.length) {
+      const stale = document.createElement("span");
+      stale.className = "asof";
+      stale.title = "These sources failed or are paused, so the board shows their last good data";
+      stale.textContent = " · " + S.asOf.join(", ");
+      el.append(stale);
+    }
     el.classList.toggle("refreshing", refreshing);
     const btn = $(b);
     btn.innerHTML = ICONS.refresh;
@@ -171,10 +181,13 @@ function drawStatus() {
 }
 function drawErrors() {
   const html = S.errors?.length
-    ? `<div class="banner" role="status"><p>Some sources failed, so the board may be incomplete.</p><ul>${S.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>`
+    ? `<div class="banner" role="status"><p>Some sources failed. The board shows their last good data where it has it.</p><ul>${S.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>`
     : "";
+  const notes = S.notices?.length ? `<div class="banner notes" role="status">${S.notices.map(n => `<p>${esc(n)}</p>`).join("")}</div>` : "";
   $("#errors").innerHTML = html;
   $("#errors2").innerHTML = html;
+  $("#notices").innerHTML = notes;
+  $("#notices2").innerHTML = notes;
 }
 
 /* List */
@@ -342,7 +355,7 @@ function paneSummary(it) {
   }
   if (it.epic?.children?.length) {
     out.push(card(`Epic ${it.epic.open} open${it.epic.done ? `, ${it.epic.done} done` : ""}`, `<ul class="rows">${it.epic.children.map(c => `<li>
-      ${c.onBoard && byId.has(c.key) ? `<button type="button" class="link mono" data-goto="${esc(c.key)}">${esc(c.key)}</button>` : ext(c.url, `<span class="mono">${esc(c.key)}</span>`)}
+      ${c.onBoard && byId.has(c.key) ? `<button type="button" class="link mono" data-goto="${esc(c.key)}">${esc(c.key)}</button>` : ext(c.url, `<span class="mono">${esc(c.key)}</span>`, "", c.key)}
       <span class="grow">${esc(c.summary)}</span>
       ${c.onBoard ? `<span class="chip ${TONE[c.tone] ?? ""}">${esc(c.stage)}</span>` : `<span class="sub">${esc([c.status, c.assignee || "unassigned"].filter(Boolean).join(", "))}</span>`}</li>`).join("")}</ul>`));
   }
@@ -350,7 +363,7 @@ function paneSummary(it) {
     const steps = d?.plan?.steps ?? [];
     const done = steps.filter(s => s.done).length;
     out.push(card(`Plan <span class="chip ${it.plan.approved ? "ok" : "warn"}">${it.plan.approved ? "Approved" : "Needs review"}</span>${steps.length ? `<span class="chip">${done} of ${steps.length} done</span>` : ""}`,
-      `<p><a href="${esc(it.plan.url)}" target="${esc(it.plan.url)}" data-tab>Open the plan</a>${it.plan.github ? ` · ${ext(it.plan.github, "Plan on GitHub")}` : ""}</p>${steps.map(s => `<label class="step${s.done ? " done" : ""}"><input type="checkbox" disabled ${s.done ? "checked" : ""}><span>${esc(s.text)}</span></label>`).join("")}`));
+      `<p><a href="${esc(it.plan.url)}" target="plan-${esc(it.key)}" data-tab data-group="${esc(linkGroup)}">Open the plan</a>${it.plan.github ? ` · ${ext(it.plan.github, "Plan on GitHub")}` : ""}</p>${steps.map(s => `<label class="step${s.done ? " done" : ""}"><input type="checkbox" disabled ${s.done ? "checked" : ""}><span>${esc(s.text)}</span></label>`).join("")}`));
   }
   const rows = [
     it.repo && ["Repository", `<span class="mono">${ICONS.git}${esc(it.repo)}</span>`],
@@ -359,7 +372,7 @@ function paneSummary(it) {
     it.jira && ["Jira", `${jiraBadge(it)}${it.jira.status ? ` <span class="none">${esc(it.jira.status)}</span>` : ""}${it.jira.missing ? ' <span class="none">not found</span>' : ""}`],
     it.parent && ["Epic", byId.has(it.parent.key)
       ? `<button type="button" class="link" data-goto="${esc(it.parent.key)}" style="border:0;background:none;padding:0;color:var(--primary);font-weight:600">${esc(it.parent.key)}</button> ${esc(it.parent.summary)}`
-      : `${ext(it.parent.url, `<span class="mono">${esc(it.parent.key)}</span>`)} ${esc(it.parent.summary)}`],
+      : `${ext(it.parent.url, `<span class="mono">${esc(it.parent.key)}</span>`, "", it.parent.key)} ${esc(it.parent.summary)}`],
     it.author && ["Author", esc(it.author)],
     it.meta && !it.author && ["Note", esc(it.meta)],
     it.worktree && ["Worktree", `<span class="mono" title="${esc(it.worktree.path)}">${esc(it.worktree.dir)}</span>`],
@@ -469,7 +482,7 @@ function syncTerm(it) {
   pane.dataset.key = want.key ?? "";
   if (want.mode === "frame") {
     pane.innerHTML = `<div class="term-bar">${ICONS.term}<span class="grow mono">${esc(want.key)}</span>
-      <a class="btn icon" href="/term/${encodeURIComponent(want.key)}" target="term-${esc(want.key)}" data-tab title="Open in its own tab" aria-label="Open in its own tab">${ICONS.external}</a></div>
+      <a class="btn icon" href="/term/${encodeURIComponent(want.key)}" target="term-${esc(want.key)}" data-tab data-group="${esc(linkGroup)}" title="Open in its own tab" aria-label="Open in its own tab">${ICONS.external}</a></div>
       <iframe src="${esc(want.src)}" title="Terminal for ${esc(it.title)}"></iframe>`;
   } else if (want.mode === "start") {
     pane.innerHTML = `<div class="term-empty">${card("No session yet", `<p class="none">A session opens a worktree and a tmux window for this item, and starts the agent in it.</p><p><button type="button" class="btn primary" data-start-web>${ICONS.play}${esc(want.text)}</button></p>`)}</div>`;
@@ -521,6 +534,7 @@ function drawDetail() {
     drawn = null;
     return;
   }
+  linkGroup = it.controls.group || it.key || "";
   if (drawn !== it.id) {
     d.innerHTML = `${headHTML(it)}<div class="panes"><div class="pane" data-p="summary"></div><div class="pane" data-p="pr"></div><div class="pane" data-p="jira"></div><div class="pane term-pane" data-p="term"></div></div>`;
     drawn = it.id;
@@ -951,5 +965,17 @@ if (layout === "board" && view.selected) {
   syncDrawer();
 }
 if (view.selected) loadDetail(view.selected);
+taskboardExtension.onInstalled(state => {
+  if (state !== "outdated") return;
+  const link = $(".get-extension");
+  if (link) {
+    link.title = "Update the tab groups extension";
+    link.setAttribute("aria-label", link.title);
+  }
+  // Once per version; if the extension still does not update, the link leads to the install page.
+  if (taskboardExtension.supported && taskboardExtension.wrote() !== taskboardExtension.want) {
+    taskboardExtension.update(false).catch(err => console.warn("taskboard extension update:", err));
+  }
+});
 timer = setTimeout(check, refreshing ? 5000 : 15000);
 })();
