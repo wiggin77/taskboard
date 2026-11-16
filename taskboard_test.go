@@ -15,11 +15,15 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -549,39 +553,6 @@ func TestTaskOrderNewestFirst(t *testing.T) {
 	}
 }
 
-func TestAgeTone(t *testing.T) {
-	now := time.Now()
-	tests := map[time.Duration]string{
-		time.Hour:          "fresh",
-		47 * time.Hour:     "fresh",
-		49 * time.Hour:     "stale",
-		7 * 24 * time.Hour: "stale",
-		8 * 24 * time.Hour: "old",
-	}
-	for age, want := range tests {
-		if got := ageTone(now.Add(-age), now); got != want {
-			t.Errorf("ageTone(%v) = %s, want %s", age, got, want)
-		}
-	}
-}
-
-func TestDateLabel(t *testing.T) {
-	now := time.Date(2026, 10, 31, 15, 0, 0, 0, time.UTC)
-	tests := []struct {
-		t    time.Time
-		want string
-	}{
-		{time.Date(2026, 10, 31, 9, 5, 0, 0, time.UTC), "today"},
-		{time.Date(2026, 10, 30, 23, 0, 0, 0, time.UTC), "Oct 30"},
-		{time.Date(2024, 8, 6, 12, 0, 0, 0, time.UTC), "Aug 6, 2024"},
-	}
-	for _, tt := range tests {
-		if got := dateLabel(tt.t, now); got != tt.want {
-			t.Errorf("dateLabel(%v) = %q, want %q", tt.t, got, tt.want)
-		}
-	}
-}
-
 func TestJiraUpdatedParse(t *testing.T) {
 	var raw jiraIssueJSON
 	if err := json.Unmarshal([]byte(`{"key":"MM-1","fields":{"updated":"2026-10-27T06:51:35.697-0700"}}`), &raw); err != nil {
@@ -871,7 +842,7 @@ func TestSettingsPage(t *testing.T) {
 		t.Fatalf("loopback: %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{`name="repos_dir" placeholder="~/src"`, `value="1m"`, ">tmux\nattach\n-t\n{target}</textarea>", `value="mattermost/mattermost"`, `value="MM"`, `id="orgs"`, `id="add-org"`, `<input data-field="name" placeholder="e.g. mattermost" value="acme"`} {
+	for _, want := range []string{`name="repos_dir" placeholder="~/src"`, `value="1m"`, ">tmux\nattach\n-t\n{target}</textarea>", `value="mattermost/mattermost"`, `value="MM"`, `id="orgs"`, `id="add-org"`, `data-field="name" placeholder="e.g. mattermost" value="acme"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("settings page missing %q", want)
 		}
@@ -1254,8 +1225,8 @@ func TestCheckedOut(t *testing.T) {
 }
 
 func TestControls(t *testing.T) {
-	local := indexData{Native: true, CanAct: true}
-	remote := indexData{CanAct: true}
+	local := abilities{Native: true, CanAct: true}
+	remote := abilities{CanAct: true}
 	sess := &Session{Target: "work:1"}
 	if c := taskControls(Task{Key: "MM-1", Stage: StageTicket}, local); c.Start != "Start session" || !c.Native || !c.Web || c.Stop || c.Clean != "" {
 		t.Errorf("not started task, local browser: %+v", c)
@@ -1266,7 +1237,7 @@ func TestControls(t *testing.T) {
 	if c := taskControls(Task{Key: "MM-1", Stage: StageCleanup, Session: sess}, local); c.Start != "" || !c.Session || !c.Stop || !c.Native || !c.Web || c.Clean == "" {
 		t.Errorf("clean-up task with a session: %+v", c)
 	}
-	if c := taskControls(Task{Key: "MM-1", Stage: StageCoding, Session: sess}, indexData{}); c.Native || c.Web || c.Stop || c.Start != "" {
+	if c := taskControls(Task{Key: "MM-1", Stage: StageCoding, Session: sess}, abilities{}); c.Native || c.Web || c.Stop || c.Start != "" {
 		t.Errorf("viewer gets no actions: %+v", c)
 	}
 	if c := taskControls(Task{Key: "MM-1", Stage: StageTicket, PR: &PR{Repo: "o/mm"}, NoCheckout: true}, local); c.Clone != "Clone repo" || c.Repo != "o/mm" || c.Start != "" || c.Native || c.Web {
@@ -1275,7 +1246,7 @@ func TestControls(t *testing.T) {
 	if c := taskControls(Task{Key: "o/mm#5", NoTicket: true, Stage: StageChangesRequested, PR: &PR{Repo: "o/mm"}, NoCheckout: true}, remote); c.Clone != "Clone repo" || c.Web {
 		t.Errorf("PR without a ticket and a missing checkout: %+v", c)
 	}
-	if c := taskControls(Task{Key: "MM-1", Stage: StageTicket, PR: &PR{Repo: "o/mm"}, NoCheckout: true}, indexData{}); c.Clone != "" {
+	if c := taskControls(Task{Key: "MM-1", Stage: StageTicket, PR: &PR{Repo: "o/mm"}, NoCheckout: true}, abilities{}); c.Clone != "" {
 		t.Errorf("viewer gets no clone button: %+v", c)
 	}
 	if c := prControls(PRLink{Number: 1}, local); c.ID != "" {
@@ -1287,7 +1258,7 @@ func TestControls(t *testing.T) {
 	if c := prControls(PRLink{Repo: "o/mm", ReviewName: "mm-pr1", NoCheckout: true}, remote); c.Clone != "Clone repo" || c.Repo != "o/mm" || c.Start != "" || c.Web {
 		t.Errorf("missing checkout: %+v", c)
 	}
-	if c := prControls(PRLink{ReviewName: "mm-pr1", NoCheckout: true}, indexData{}); c.Clone != "" {
+	if c := prControls(PRLink{ReviewName: "mm-pr1", NoCheckout: true}, abilities{}); c.Clone != "" {
 		t.Errorf("viewer gets no clone button: %+v", c)
 	}
 	if c := prControls(PRLink{ReviewName: "mm-pr1", Role: RoleReviewed, Review: &Review{Worktree: &Worktree{}}}, local); c.Start != "Resume review" || c.Clean == "" {
@@ -1665,17 +1636,14 @@ func TestHighlightEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || len(res.Highlights) != 2 {
 		t.Errorf("version highlights: %s", rec.Body.String())
 	}
-	page := do("GET", "/", local, false, "").Body.String()
-	if !strings.Contains(page, `highlighted" data-id="MM-2"`) || !strings.Contains(page, `highlighted" data-id="mattermost/logr#5"`) {
-		t.Error("index should mark highlighted task and review rows")
+	st := getState(t, h, local)
+	if !slices.Equal(st.Highlights, []string{"MM-2", "mattermost/logr#5"}) {
+		t.Errorf("state highlights = %v, want the task and the review", st.Highlights)
 	}
-	if strings.Contains(page, `highlighted" data-id="MM-1"`) {
-		t.Error("MM-1 is not highlighted")
-	}
-	if !strings.Contains(page, "data-highlight") {
+	if !st.CanAct {
 		t.Error("a local browser should get highlight toggles")
 	}
-	if page := do("GET", "/", "192.0.2.1:1234", false, "").Body.String(); strings.Contains(page, "data-highlight ") {
+	if getState(t, h, "192.0.2.1:1234").CanAct {
 		t.Error("a viewer should not get highlight toggles")
 	}
 }
@@ -1853,7 +1821,42 @@ func TestAddRepoEndpointGuards(t *testing.T) {
 	}
 }
 
-func TestIndexAddRepoButton(t *testing.T) {
+func getState(t *testing.T, h http.Handler, remote string) viewState {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/state", nil)
+	req.Host = "localhost"
+	req.RemoteAddr = remote
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/state: %d %s", rec.Code, rec.Body)
+	}
+	var st viewState
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("/state body %q: %v", rec.Body.String(), err)
+	}
+	return st
+}
+
+func (st viewState) item(id string) (viewItem, bool) {
+	for _, it := range st.Items {
+		if it.ID == id {
+			return it, true
+		}
+	}
+	return viewItem{}, false
+}
+
+func (st viewState) group(id string) (viewGroup, bool) {
+	for _, g := range st.Groups {
+		if g.ID == id {
+			return g, true
+		}
+	}
+	return viewGroup{}, false
+}
+
+func TestStateAddRepo(t *testing.T) {
 	board := NewBoard(testConfig(t))
 	board.snap = Snapshot{
 		Reviews:  []PRLink{{Repo: "acme/widget", Number: 1, Role: RoleRequested}},
@@ -1861,18 +1864,14 @@ func TestIndexAddRepoButton(t *testing.T) {
 		Updated:  time.Now(),
 	}
 	h := newServer(board, "")
-	get := func(remote string) string {
-		req := httptest.NewRequest("GET", "/", nil)
-		req.Host = "localhost"
-		req.RemoteAddr = remote
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec.Body.String()
+	local := getState(t, h, "127.0.0.1:1234")
+	if g, ok := local.group("other-repos"); !ok || !g.CanAdd {
+		t.Errorf("a local browser should be able to add repos from Other repos: %+v", g)
 	}
-	if n := strings.Count(get("127.0.0.1:1234"), `data-add-repo="acme/widget"`); n != 1 {
-		t.Errorf("local request has %d add buttons, want 1 (Other repos only)", n)
+	if g, ok := local.group("reviews"); !ok || g.CanAdd {
+		t.Errorf("Reviews should not offer adding repos: %+v", g)
 	}
-	if strings.Contains(get("192.0.2.1:1234"), "data-add-repo=") {
+	if g, _ := getState(t, h, "192.0.2.1:1234").group("other-repos"); g.CanAdd {
 		t.Error("a viewer should not get add buttons")
 	}
 }
@@ -1898,12 +1897,12 @@ func TestStaleClone(t *testing.T) {
 }
 
 func TestCreateJiraControls(t *testing.T) {
-	local := indexData{CanAct: true}
+	local := abilities{CanAct: true}
 	pr := &PR{Repo: "o/mm", Number: 5}
 	if c := taskControls(Task{Key: "o/mm#5", NoTicket: true, Stage: StageChangesRequested, PR: pr}, local); c.Jira == "" {
 		t.Error("a ticketless PR should offer Create Jira")
 	}
-	if c := taskControls(Task{Key: "o/mm#5", NoTicket: true, Stage: StageChangesRequested, PR: pr}, indexData{}); c.Jira != "" {
+	if c := taskControls(Task{Key: "o/mm#5", NoTicket: true, Stage: StageChangesRequested, PR: pr}, abilities{}); c.Jira != "" {
 		t.Error("a viewer should not see Create Jira")
 	}
 	if c := taskControls(Task{Key: "MM-1", Stage: StageTicket, PR: pr}, local); c.Jira != "" {
@@ -2047,47 +2046,24 @@ func TestSectionOrder(t *testing.T) {
 		OtherPRs: []PRLink{{Repo: "c/d", Number: 2}},
 		Updated:  time.Now(),
 	}
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Host = "localhost"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec := httptest.NewRecorder()
-	newServer(board, "").ServeHTTP(rec, req)
-	page := rec.Body.String()
+	st := getState(t, newServer(board, ""), "127.0.0.1:1234")
 	order := []string{"Needs you", "Reviews", "Waiting on others", "In progress", "Needs clean-up", "Epics", "Not started", "Other repos", "Done"}
-	last := -1
-	for _, name := range order {
-		i := strings.Index(page, `<section id="`+slug(name)+`"`)
-		if i < last {
-			t.Errorf("section %s is out of order", name)
-		}
-		last = i
-	}
-	for _, name := range order {
-		sec := page[strings.Index(page, `<section id="`+slug(name)+`"`):]
-		sec = strings.TrimSpace(sec[strings.Index(sec, ">")+1:])
-		want := "<details open><summary>"
-		switch name {
-		case "Done":
-			want = "<details><summary>"
-		case "Epics":
-			want = "<h2>"
-		}
-		if !strings.HasPrefix(sec, want) {
-			t.Errorf("section %s should start with %s", name, want)
+	var got []string
+	for _, g := range st.Groups {
+		got = append(got, g.Name)
+		if g.ID != slug(g.Name) || g.Count != len(g.IDs) {
+			t.Errorf("group %+v should have the slug of its name and a count of its items", g)
 		}
 	}
-	nav := page[:strings.Index(page, "</nav>")]
-	last = -1
-	for _, name := range order {
-		i := strings.Index(nav, `href="#`+slug(name)+`"`)
-		if i < last {
-			t.Errorf("nav link %s is out of order", name)
-		}
-		last = i
+	if !slices.Equal(got, order) {
+		t.Errorf("groups = %v, want %v", got, order)
+	}
+	if g, _ := st.group("needs-you"); g.Tone != "needs" {
+		t.Errorf("Needs you should have the needs tone, got %q", g.Tone)
 	}
 }
 
-func TestIndexEpics(t *testing.T) {
+func TestStateEpics(t *testing.T) {
 	cfg := testConfig(t)
 	board := NewBoard(cfg)
 	tasks := buildTasks(cfg, sources{
@@ -2103,37 +2079,381 @@ func TestIndexEpics(t *testing.T) {
 		Updated: time.Now(),
 	}
 	h := newServer(board, "")
-	get := func(remote string) string {
-		req := httptest.NewRequest("GET", "/", nil)
+	st := getState(t, h, "127.0.0.1:1234")
+	epic, ok := st.item("MM-10")
+	if !ok || epic.Epic == nil || epic.Epic.Open != 2 || len(epic.Epic.Children) != 2 {
+		t.Fatalf("epic item = %+v", epic)
+	}
+	if g, _ := st.group("epics"); !slices.Equal(g.IDs, []string{"MM-10"}) {
+		t.Errorf("Epics should list the epic once: %v", g.IDs)
+	}
+	if g, _ := st.group("not-started"); slices.Contains(g.IDs, "MM-10") || !slices.Contains(g.IDs, "MM-11") {
+		t.Errorf("an epic with no work of its own should not be in Not started: %v", g.IDs)
+	}
+	if child, _ := st.item("MM-11"); child.Parent == nil || child.Parent.Key != "MM-10" || !child.Parent.OnBoard {
+		t.Errorf("child should link to its epic on the board: %+v", child.Parent)
+	}
+	if orphan, _ := st.item("MM-12"); orphan.Parent == nil || orphan.Parent.OnBoard || orphan.Parent.URL != cfg.issueURL("MM-99") {
+		t.Errorf("a child of an epic that is not on the board should link to Jira: %+v", orphan.Parent)
+	}
+	var seen int
+	for _, it := range st.Items {
+		if it.ID == "MM-11" {
+			seen++
+		}
+	}
+	if seen != 1 {
+		t.Errorf("MM-11 is in %d items, want 1", seen)
+	}
+	viewer := getState(t, h, "192.0.2.1:1234")
+	if e, ok := viewer.item("MM-10"); !ok || e.Epic == nil || e.Controls.Start != "" {
+		t.Error("a viewer should see the epics, read-only")
+	}
+}
+
+func TestADFText(t *testing.T) {
+	doc := `{"type":"doc","version":1,"content":[
+		{"type":"paragraph","content":[{"type":"text","text":"Hello "},{"type":"mention","attrs":{"text":"@ana"}},{"type":"hardBreak"},{"type":"text","text":"again"}]},
+		{"type":"bulletList","content":[
+			{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"one"}]}]},
+			{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"two"}]}]}]},
+		{"type":"paragraph","content":[{"type":"inlineCard","attrs":{"url":"https://example.com/x"}}]}]}`
+	want := "Hello @ana\nagain\n\n- one\n- two\n\nhttps://example.com/x"
+	if got := adfText(json.RawMessage(doc)); got != want {
+		t.Errorf("adfText = %q, want %q", got, want)
+	}
+	if got := adfText(json.RawMessage(`" plain text "`)); got != "plain text" {
+		t.Errorf("plain string = %q", got)
+	}
+	for _, in := range []string{``, `null`, `{bad`} {
+		if got := adfText(json.RawMessage(in)); got != "" {
+			t.Errorf("adfText(%q) = %q, want empty", in, got)
+		}
+	}
+	long := `"` + strings.Repeat("x", maxTextRunes+10) + `"`
+	if got := []rune(adfText(json.RawMessage(long))); len(got) != maxTextRunes+1 {
+		t.Errorf("long text has %d runes, want a cut at %d plus an ellipsis", len(got), maxTextRunes)
+	}
+}
+
+func TestParseJiraDetail(t *testing.T) {
+	var comments []string
+	for i := range maxComments + 5 {
+		comments = append(comments, fmt.Sprintf(`{"author":{"displayName":"Ana Ruiz"},"created":"2026-10-27T06:51:35.697-0700","body":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"c%d"}]}]}}`, i))
+	}
+	out := []byte(`{"key":"MM-1","fields":{"updated":"2026-10-27T06:51:35.697-0700",
+		"status":{"name":"Closed","statusCategory":{"key":"done"}},
+		"priority":{"name":"High"},"assignee":{"displayName":"Felipe M"},"reporter":null,"labels":["a","b"],
+		"description":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Body"}]}]},
+		"subtasks":[{"key":"MM-2","fields":{"summary":"Sub","status":{"name":"To Do","statusCategory":{"key":"new"}}}}],
+		"comment":{"total":` + fmt.Sprint(maxComments+5) + `,"comments":[` + strings.Join(comments, ",") + `]}}}`)
+	d, err := parseJiraDetail(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Key != "MM-1" || d.Status != "Closed" || !d.Done || d.Priority != "High" || d.Assignee != "Felipe M" || d.Reporter != "" ||
+		d.Description != "Body" || !slices.Equal(d.Labels, []string{"a", "b"}) || d.Updated != "2026-10-27T13:51:35Z" {
+		t.Errorf("detail = %+v", d)
+	}
+	if len(d.Subtasks) != 1 || d.Subtasks[0] != (JiraSubtask{Key: "MM-2", Summary: "Sub", Status: "To Do"}) {
+		t.Errorf("subtasks = %+v", d.Subtasks)
+	}
+	if len(d.Comments) != maxComments || d.CommentsAll != maxComments+5 || d.Comments[0].Body != "c5" || d.Comments[maxComments-1].Body != fmt.Sprintf("c%d", maxComments+4) {
+		t.Errorf("comments keep the latest %d of %d: first %q, got %d of %d", maxComments, maxComments+5, d.Comments[0].Body, len(d.Comments), d.CommentsAll)
+	}
+	if _, err := parseJiraDetail([]byte("nope")); err == nil {
+		t.Error("bad JSON should fail")
+	}
+}
+
+func TestParsePRDetail(t *testing.T) {
+	out := []byte(`{"title":"T","state":"OPEN","isDraft":true,"headRefName":"feat","baseRefName":"main","changedFiles":3,"additions":10,"deletions":2,
+		"reviewDecision":"CHANGES_REQUESTED","updatedAt":"2026-10-27T13:51:35Z",
+		"latestReviews":[{"author":{"login":"tom"},"state":"CHANGES_REQUESTED"},{"author":{"login":"ana"},"state":"APPROVED"}],
+		"reviewRequests":[{"__typename":"User","login":"tom"},{"__typename":"Team","name":"Core","slug":"core"}],
+		"statusCheckRollup":[
+			{"__typename":"CheckRun","name":"build","workflowName":"CI","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-10-27T10:00:00Z","completedAt":"2026-10-27T10:01:42Z","detailsUrl":"https://x/1"},
+			{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-10-27T10:00:00Z","completedAt":"2026-10-27T10:00:31Z"},
+			{"__typename":"CheckRun","name":"e2e","status":"IN_PROGRESS"},
+			{"__typename":"CheckRun","name":"docs","status":"COMPLETED","conclusion":"SKIPPED"},
+			{"__typename":"StatusContext","context":"ci/legacy","state":"PENDING","targetUrl":"https://x/2"}]}`)
+	d, err := parsePRDetail(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Title != "T" || !d.Draft || d.Branch != "feat" || d.Base != "main" || d.Files != 3 || d.Additions != 10 || d.Deletions != 2 || d.Review != "CHANGES_REQUESTED" {
+		t.Errorf("detail = %+v", d)
+	}
+	wantChecks := []PRCheck{
+		{Name: "CI / build", State: "ok", Detail: "1m 42s", URL: "https://x/1"},
+		{Name: "lint", State: "fail", Detail: "31s"},
+		{Name: "e2e", State: "run", Detail: "in progress"},
+		{Name: "docs", State: "skip", Detail: "skipped"},
+		{Name: "ci/legacy", State: "run", Detail: "pending", URL: "https://x/2"},
+	}
+	if !slices.Equal(d.Checks, wantChecks) {
+		t.Errorf("checks = %+v, want %+v", d.Checks, wantChecks)
+	}
+	wantReviewers := []PRReviewer{{"tom", "changes"}, {"ana", "approved"}, {"Core", "pending"}}
+	if !slices.Equal(d.Reviewers, wantReviewers) {
+		t.Errorf("reviewers = %+v, want %+v (a requested reviewer who already reviewed shows once)", d.Reviewers, wantReviewers)
+	}
+}
+
+func TestParsePlanSteps(t *testing.T) {
+	got := parsePlanSteps([]byte("---\nstatus: approved\n---\n# Plan\n- [ ] first\n  * [x] second  \n- plain bullet\n- [X] third\n"))
+	want := []PlanStep{{"first", false}, {"second", true}, {"third", true}}
+	if !slices.Equal(got, want) {
+		t.Errorf("steps = %+v, want %+v", got, want)
+	}
+}
+
+func TestTTLCache(t *testing.T) {
+	now := time.Now()
+	c := newTTLCache[int](time.Minute)
+	c.now = func() time.Time { return now }
+	calls := 0
+	load := func() (int, error) { calls++; return calls, nil }
+	get := func(stamp string) int {
+		v, err := c.get("k", stamp, load)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if get("a") != 1 || get("a") != 1 || calls != 1 {
+		t.Errorf("a second read inside the limit should use the cache, calls = %d", calls)
+	}
+	if get("b") != 2 {
+		t.Error("a new stamp should load again")
+	}
+	now = now.Add(time.Minute + time.Second)
+	if get("b") != 3 {
+		t.Error("an entry older than the limit should load again")
+	}
+	boom := errors.New("boom")
+	fail := true
+	flaky := func() (int, error) {
+		if fail {
+			return 0, boom
+		}
+		return 9, nil
+	}
+	if _, err := c.get("e", "s", flaky); !errors.Is(err, boom) {
+		t.Errorf("error = %v", err)
+	}
+	fail = false
+	if v, err := c.get("e", "s", flaky); err != nil || v != 9 {
+		t.Errorf("an error should not be kept: %d %v", v, err)
+	}
+}
+
+func TestTTLCacheSharesLoads(t *testing.T) {
+	c := newTTLCache[int](time.Minute)
+	var calls atomic.Int32
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			v, err := c.get("k", "s", func() (int, error) {
+				calls.Add(1)
+				<-release
+				return 7, nil
+			})
+			if err != nil || v != 7 {
+				t.Errorf("got %d %v", v, err)
+			}
+		})
+	}
+	for c.m["k"] == nil {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if n := calls.Load(); n != 1 {
+		t.Errorf("%d loads, want the callers to share one", n)
+	}
+}
+
+func detailBoard(t *testing.T) (*Board, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	board := NewBoard(testConfig(t))
+	var jiraCalls, prCalls atomic.Int32
+	board.loadJira = func(ctx context.Context, key string) (JiraDetail, error) {
+		jiraCalls.Add(1)
+		if key == "MM-2" {
+			return JiraDetail{}, errors.New("acli is down")
+		}
+		return JiraDetail{Key: key, Status: "In Progress"}, nil
+	}
+	board.loadPR = func(ctx context.Context, repo string, n int) (PRDetail, error) {
+		prCalls.Add(1)
+		return PRDetail{Title: fmt.Sprintf("%s#%d", repo, n)}, nil
+	}
+	updated := time.Now()
+	board.snap = Snapshot{
+		Tasks: []Task{
+			{Key: "MM-1", Updated: updated, PR: &PR{Repo: "o/mm", Number: 5, HeadSHA: "abc", UpdatedAt: updated}},
+			{Key: "MM-2", Updated: updated, PR: &PR{Repo: "o/mm", Number: 6, UpdatedAt: updated}},
+			{Key: "o/mm#7", NoTicket: true, PR: &PR{Repo: "o/mm", Number: 7}},
+			{Key: "MM-3", JiraMissing: true},
+		},
+		Reviews:  []PRLink{{Repo: "o/other", Number: 9, Key: "MM-9", UpdatedAt: updated}},
+		OtherPRs: []PRLink{{Repo: "o/else", Number: 10, UpdatedAt: updated}},
+		Updated:  updated,
+	}
+	return board, &jiraCalls, &prCalls
+}
+
+func TestDetailRequest(t *testing.T) {
+	board, _, _ := detailBoard(t)
+	cases := []struct {
+		id       string
+		jira     string
+		repo     string
+		number   int
+		wantable bool
+	}{
+		{"MM-1", "MM-1", "o/mm", 5, true},
+		{"o/mm#7", "", "o/mm", 7, true},
+		{"MM-3", "", "", 0, true},
+		{"o/other#9", "MM-9", "o/other", 9, true},
+		{"o/else#10", "", "o/else", 10, true},
+		{"MM-404", "", "", 0, false},
+	}
+	for _, c := range cases {
+		req, ok := board.detailFor(c.id)
+		if ok != c.wantable || req.jiraKey != c.jira || req.repo != c.repo || req.number != c.number {
+			t.Errorf("%s: %+v %v", c.id, req, ok)
+		}
+	}
+}
+
+func TestDetailEndpoint(t *testing.T) {
+	board, jiraCalls, prCalls := detailBoard(t)
+	h := newServer(board, "")
+	get := func(remote, id string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/detail?id="+url.QueryEscape(id), nil)
 		req.Host = "localhost"
 		req.RemoteAddr = remote
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		return rec.Body.String()
+		return rec
 	}
-	page := get("127.0.0.1:1234")
-	for _, want := range []string{
-		`id="epic-MM-10"`,
-		`<span class="badge">Epic</span>Big epic`,
-		`href="#epic-MM-10" data-to-epic="MM-10"`,
-		`href="` + cfg.issueURL("MM-99") + `"`,
-		`data-goto="MM-11"`,
-		`Open, Jack`,
-		`href="#epics"`,
-	} {
-		if !strings.Contains(page, want) {
-			t.Errorf("index is missing %s", want)
+	const local = "127.0.0.1:1234"
+	if rec := get("192.0.2.1:1234", "MM-1"); rec.Code != http.StatusForbidden {
+		t.Errorf("viewer: %d, want 403", rec.Code)
+	}
+	if rec := get(local, "MM-404"); rec.Code != http.StatusNotFound {
+		t.Errorf("unknown id: %d, want 404", rec.Code)
+	}
+	if jiraCalls.Load()+prCalls.Load() != 0 {
+		t.Error("a refused or unknown request must not call acli or gh")
+	}
+
+	var d TaskDetail
+	for range 2 {
+		rec := get(local, "MM-1")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("detail: %d %s", rec.Code, rec.Body)
+		}
+		d = TaskDetail{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil {
+			t.Fatal(err)
 		}
 	}
-	notStarted := page[strings.Index(page, `id="not-started"`):]
-	notStarted = notStarted[:strings.Index(notStarted, "</section>")]
-	if strings.Contains(notStarted, `data-id="MM-10"`) {
-		t.Error("an epic with no work of its own should not be in Not started")
+	if d.Jira == nil || d.Jira.Status != "In Progress" || d.PR == nil || d.PR.Title != "o/mm#5" {
+		t.Errorf("detail = %+v", d)
 	}
-	if strings.Count(page, `data-id="MM-11"`) != 1 {
-		t.Error("an on-board child should have one full row")
+	if jiraCalls.Load() != 1 || prCalls.Load() != 1 {
+		t.Errorf("two requests made %d Jira and %d GitHub calls, want 1 each", jiraCalls.Load(), prCalls.Load())
 	}
-	if viewer := get("192.0.2.1:1234"); !strings.Contains(viewer, `id="epic-MM-10"`) || strings.Contains(viewer, "data-highlight ") {
-		t.Error("a viewer should see the epics read-only")
+
+	var partial TaskDetail
+	json.Unmarshal(get(local, "MM-2").Body.Bytes(), &partial)
+	if partial.Jira != nil || !strings.Contains(partial.JiraError, "acli is down") || partial.PR == nil {
+		t.Errorf("a Jira failure should leave the PR half in place: %+v", partial)
+	}
+	var unknown TaskDetail
+	json.Unmarshal(get(local, "MM-3").Body.Bytes(), &unknown)
+	if unknown.Jira != nil || unknown.PR != nil || unknown.JiraError != "" {
+		t.Errorf("a task Jira does not know needs no calls: %+v", unknown)
+	}
+
+	board.mu.Lock()
+	board.snap.Tasks[0].Updated = board.snap.Tasks[0].Updated.Add(time.Minute)
+	board.mu.Unlock()
+	get(local, "MM-1")
+	if jiraCalls.Load() != 3 || prCalls.Load() != 2 {
+		t.Errorf("a newer Updated should reload Jira only: %d Jira, %d GitHub calls", jiraCalls.Load(), prCalls.Load())
+	}
+}
+
+func TestIndexBootState(t *testing.T) {
+	board := NewBoard(testConfig(t))
+	board.snap = Snapshot{
+		Tasks:   []Task{{Key: "MM-1", Summary: `</script><b>"x"`, Stage: StageCIFailing}},
+		Updated: time.Now(),
+	}
+	h := newServer(board, "")
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Host = "localhost"
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	page := rec.Body.String()
+	_, rest, ok := strings.Cut(page, `<script id="boot" type="application/json">`)
+	if !ok {
+		t.Fatalf("no boot data in the page:\n%s", page)
+	}
+	raw, _, _ := strings.Cut(rest, "</script>")
+	var st viewState
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		t.Fatalf("boot data %q: %v", raw, err)
+	}
+	if it, ok := st.item("MM-1"); !ok || it.Title != `</script><b>"x"` || !st.CanAct {
+		t.Errorf("boot state = %+v", st)
+	}
+	for _, f := range []string{"app.js", "app.css", "rail.js"} {
+		if !regexp.MustCompile(`/static/` + regexp.QuoteMeta(f) + `\?v=[0-9a-f]{8}`).MatchString(page) {
+			t.Errorf("page should link %s with a content version", f)
+		}
+	}
+	for _, f := range []string{"app.js", "app.css", "rail.js", "settings.js"} {
+		req := httptest.NewRequest("GET", "/static/"+f, nil)
+		req.Host = "localhost"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Errorf("/static/%s: %d, %d bytes", f, rec.Code, rec.Body.Len())
+		}
+	}
+}
+
+func TestEmbedSetting(t *testing.T) {
+	base := `{"project_keys":["MM"],"jira":{"base_url":"https://x.atlassian.net"},"repos":[{"name":"a/b"}]`
+	cfg, err := parseConfig([]byte(base + `}`))
+	if err != nil || cfg.EmbedSourcePages {
+		t.Fatalf("default: %v %v", cfg.EmbedSourcePages, err)
+	}
+	if raw, _ := json.Marshal(cfg); strings.Contains(string(raw), "embed_source_pages") {
+		t.Errorf("the default should not be written to the file: %s", raw)
+	}
+	cfg, err = parseConfig([]byte(base + `,"embed_source_pages":true}`))
+	if err != nil || !cfg.EmbedSourcePages {
+		t.Fatalf("on: %v %v", cfg.EmbedSourcePages, err)
+	}
+	board := NewBoard(cfg)
+	if st := getState(t, newServer(board, ""), "127.0.0.1:1"); !st.Embed {
+		t.Error("state should carry the embed setting")
+	}
+	req := httptest.NewRequest("GET", "/settings", nil)
+	req.Host = "localhost"
+	req.RemoteAddr = "127.0.0.1:1"
+	rec := httptest.NewRecorder()
+	newServer(board, "/tmp/taskboard.json").ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `id="embed_source_pages" role="switch" aria-checked="true"`) {
+		t.Error("settings page should show the switch as on")
 	}
 }

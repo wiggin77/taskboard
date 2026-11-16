@@ -1,279 +1,135 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-{{template "theme"}}
+{{template "head"}}
 <title>taskboard settings</title>
-<style>
-{{template "tokens"}}
-body{padding-top:1.5rem;max-width:48rem}
-a{color:var(--link);text-decoration:none}
-a:hover{text-decoration:underline}
-:focus-visible{outline:2px solid var(--link);outline-offset:2px;border-radius:4px}
-header{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:.25rem}
-.nav{display:flex;align-items:center;gap:1rem}
-h1{font-size:1.25rem;font-weight:700;letter-spacing:-.02em;margin:0}
-.path{color:var(--muted);font-size:.8125rem;margin:0 0 1.5rem;overflow-wrap:anywhere}
-fieldset{margin:0 0 1.25rem;padding:1rem 1.1rem 1.1rem;background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}
-legend{float:left;width:100%;margin:0 0 .75rem;padding:0;font-size:.9375rem;font-weight:650}
-label{display:block;margin-top:.9rem;font-size:.8125rem;font-weight:600}
-legend+label,legend+.hint+label{margin-top:0}
-.hint{display:block;margin-top:.2rem;color:var(--muted);font-size:.75rem;font-weight:400}
-fieldset>.hint{margin:-.5rem 0 .75rem}
-input,textarea{display:block;width:100%;margin-top:.3rem;padding:.4rem .55rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);
-  font:13.5px/1.45 ui-monospace,"JetBrains Mono","SF Mono",Menlo,monospace}
-textarea{resize:vertical;min-height:4.5rem}
-input:focus,textarea:focus{outline:2px solid var(--link);outline-offset:-1px}
-.row3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 .75rem;align-items:end}
-.row2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 .75rem;align-items:end}
-input::placeholder,textarea::placeholder{color:var(--faint)}
-.repo{--rail:oklch(var(--repo-l) var(--repo-c) 250);
-  display:grid;grid-template-columns:minmax(0,1fr) 12rem auto;grid-template-areas:"name plans remove" "path base .";gap:.5rem .6rem;
-  align-items:end;padding:.65rem .8rem .8rem;background:color-mix(in oklch,var(--rail) var(--repo-tint),var(--bg));
-  border:1px solid color-mix(in oklch,var(--rail) 30%,var(--line));border-left:4px solid var(--rail);border-radius:8px}
-.repo+.repo{margin-top:.6rem}
-.repo label{margin-top:0;color:var(--muted);font-size:.75rem;font-weight:500}
-.repo input{background:var(--surface)}
-.repo .repo-name input{font-weight:650}
-.repo.removed{--repo-c:0;border-style:dashed}
-.repo .repo-name{grid-area:name}
-.repo .repo-plans{grid-area:plans}
-.repo .repo-path{grid-area:path}
-.repo .repo-base{grid-area:base}
-.repo .remove{grid-area:remove;margin-bottom:2px}
-.repo:not(.removed) .remove:hover{border-color:color-mix(in srgb,var(--fail) 50%,var(--line));color:var(--fail)}
-.remove .undo,.removed .remove .trash{display:none}
-.removed .remove .undo{display:block}
-.repo.removed label{color:var(--muted)}
-.repo.removed input{text-decoration:line-through;opacity:.6}
-.repo.removed::after{content:"Removed when you save.";grid-column:1 / -1;color:var(--muted);font-size:.75rem}
-.repo.org{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name remove"}
-button{padding:.35rem .85rem;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink);
-  font:inherit;font-size:.8125rem;font-weight:550;cursor:pointer;transition:border-color .12s}
-button:hover:not(:disabled){border-color:var(--muted)}
-button:disabled{color:var(--muted);cursor:default}
-button.primary{background:var(--link);border-color:var(--link);color:var(--surface)}
-.add{display:grid;margin:.75rem 0 0 auto}
-.actions{position:sticky;bottom:0;display:flex;align-items:center;gap:1rem;padding:.9rem 0;background:color-mix(in srgb,var(--bg) 85%,transparent);
-  -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
-#status{margin:0;font-size:.8125rem;white-space:pre-wrap}
-#status.error{color:var(--fail)}
-#status.ok{color:var(--ok)}
-@media (max-width:40rem){
-  .row3,.row2{grid-template-columns:minmax(0,1fr)}
-  .repo{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name remove" "path path" "plans ." "base ."}
-}
-</style>
 </head>
-<body>
-<header>
-  <h1>Settings</h1>
-  <div class="nav">
-    <a href="/">Back to board</a>
-    {{template "themebutton"}}
-  </div>
-</header>
-<p class="path">Saved to {{.ConfigPath}}. Changes apply right away, except the listen address.</p>
-
+<body class="shell">
+<div class="app">
+  <nav class="rail" id="rail" aria-label="Groups"></nav>
+  <section class="settings-view" aria-label="Settings">
+    <div class="s-head">
+      <h1>Settings</h1>
+      <span class="path">Saved to {{.ConfigPath}}. Changes apply right away, except the listen address.</span>
+      <button type="button" class="btn" id="copy-json">Copy as JSON</button>
+    </div>
+    <div class="s-body">
+      <nav class="s-nav" id="s-nav" aria-label="Settings sections"></nav>
+      <div class="s-content">
 {{with .Config}}
-<form id="settings">
-<fieldset>
-  <legend>Jira</legend>
-  <label>Jira site URL<span class="hint">Only used to build ticket links. Tickets are read through acli, as whoever it is logged in as.</span>
-    <input name="jira.base_url" type="url" required placeholder="e.g. https://yourcompany.atlassian.net" value="{{.Jira.BaseURL}}"></label>
-  <label>Tickets to show (JQL)<span class="hint">Tickets matching this query always appear. Tickets named by a PR, worktree or session appear even if it misses them.</span>
-    <textarea name="jira.jql" rows="2" placeholder="assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC">{{.Jira.JQL}}</textarea></label>
-  <label>Project keys<span class="hint">Comma separated. A key like MM-1234 in a branch name, PR title, plan file name or tmux window name ties it to that ticket.</span>
-    <input name="project_keys" required placeholder="e.g. MM, PLUG" value="{{join .ProjectKeys ", "}}"></label>
-  <div class="row2">
-    <label>Days to keep finished tasks<span class="hint">Tasks whose PR merged or ticket was resolved this recently stay under Done. Default is 30.</span>
-      <input name="done_days" type="number" min="1" required value="{{.DoneDays}}"></label>
-    <label>Merged PRs to check per repo<span class="hint">Recent merged PRs checked for a ticket that still needs closing. Default is 20.</span>
-      <input name="merged_pr_limit" type="number" min="1" required value="{{.MergedPRLimit}}"></label>
-  </div>
-</fieldset>
+<form id="settings" class="s-inner" autocomplete="off">
+<section class="s-sec" data-sec="sync" data-title="Sync" data-icon="sync">
+  <h2>Sync</h2>
+  <p class="desc">Control how often the board refreshes from GitHub and Jira. The board is on screen while any browser tab is showing it, and for 15 minutes after. Use durations like 90s, 2m or 1h.</p>
+  <div class="field"><div><label class="flabel" for="poll_interval">Refresh while on screen</label><p class="hint">At least 10s.</p></div>
+    <div><input class="in short" id="poll_interval" name="poll_interval" required placeholder="e.g. 2m" value="{{.PollInterval}}"></div></div>
+  <div class="field"><div><label class="flabel" for="idle_poll_interval">Refresh while off screen</label><p class="hint">0 turns it off, and showing the board again refreshes right away. Otherwise at least the on-screen interval.</p></div>
+    <div><input class="in short" id="idle_poll_interval" name="idle_poll_interval" placeholder="0" value="{{.IdlePollInterval}}"></div></div>
+  <div class="field"><div><label class="flabel" for="refresh_timeout">Refresh time limit</label><p class="hint">A refresh still running after this is cut short and reports the sources it missed.</p></div>
+    <div><input class="in short" id="refresh_timeout" name="refresh_timeout" required placeholder="e.g. 5m" value="{{.RefreshTimeout}}"></div></div>
+  <div class="field"><div><label class="flabel" for="merged_pr_limit">Merged PRs to check per repo</label><p class="hint">Recent merged PRs checked for a ticket that still needs closing. Default is 20.</p></div>
+    <div><input class="in short" id="merged_pr_limit" name="merged_pr_limit" type="number" min="1" required value="{{.MergedPRLimit}}"></div></div>
+  <div class="field"><div><label class="flabel" for="done_days">Days to keep finished tasks</label><p class="hint">Tasks whose PR merged or ticket was resolved this recently stay under Done. Default is 30.</p></div>
+    <div class="suffix"><input class="in short" id="done_days" name="done_days" type="number" min="1" required value="{{.DoneDays}}"><span class="none">days</span></div></div>
+</section>
 
-<fieldset id="repos">
-  <legend>Repos</legend>
-  <label>Repos folder<span class="hint">Full path, or starting with ~/ for your home folder. A repo's local checkout without a leading / or ~/ is inside this folder. Default is ~/src.</span>
-  <input name="repos_dir" placeholder="~/src" value="{{shortHome .ReposDir}}"></label>
-  
-  <label>Watched repositories<span class="hint">Your PRs in these repos become tasks; PRs elsewhere go under Other repos, limited by the organizations below. With a local checkout, the board also shows its worktrees and the plan files in each worktree's plans folder (default is 'plans'), with the ticket key anywhere in the file name, like MM-1234.md or 2026-10-07-MM-1234-sync.md.</span></label>
-  {{range .Repos}}{{template "repo" (repoRow $.Config .)}}{{end}}
-  <button class="icon add" type="button" id="add-repo" title="Add repo" aria-label="Add repo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>
-</fieldset>
+<section class="s-sec" data-sec="jira" data-title="Jira" data-icon="jira">
+  <h2>Jira</h2>
+  <p class="desc">Choose which Jira tickets appear as tasks. Tickets are read through acli, as whoever it is logged in as.</p>
+  <div class="field"><div><label class="flabel" for="jira.base_url">Site URL</label><p class="hint">Only used to build ticket links.</p></div>
+    <div><input class="in" id="jira.base_url" name="jira.base_url" type="url" required placeholder="e.g. https://yourcompany.atlassian.net" value="{{.Jira.BaseURL}}"></div></div>
+  <div class="field"><div><label class="flabel" for="project_keys">Project keys</label><p class="hint">Comma separated. A key like MM-1234 in a branch name, PR title, plan file name or tmux window name ties it to that ticket.</p></div>
+    <div><input class="in mono" id="project_keys" name="project_keys" required placeholder="e.g. MM, PLUG" value="{{join .ProjectKeys ", "}}"></div></div>
+  <div class="field"><div><label class="flabel" for="jira.jql">Tickets to show (JQL)</label><p class="hint">Tickets matching this query always appear. Tickets named by a PR, worktree or session appear even if it misses them.</p></div>
+    <div><textarea class="in mono" id="jira.jql" name="jira.jql" rows="3" spellcheck="false" placeholder="assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC">{{.Jira.JQL}}</textarea></div></div>
+</section>
 
-<fieldset id="orgs">
-  <legend>Organizations for Other repos</legend>
-  <span class="hint">Other repos lists PRs from these organizations or user accounts only, e.g. mattermost. With none listed, every repo shows. Repos in the Repos section always show, whatever their organization.</span>
+<section class="s-sec" data-sec="github" data-title="GitHub" data-icon="github" id="orgs">
+  <h2>GitHub</h2>
+  <p class="desc">Other repos lists PRs from these organizations or user accounts only, e.g. mattermost. With none listed, every repo shows. Repos in the Repositories section always show, whatever their organization.</p>
   {{range .GitHub.Organizations}}{{template "org" .}}{{end}}
-  <button class="icon add" type="button" id="add-org" title="Add organization" aria-label="Add organization"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>
-</fieldset>
+  <button class="btn add-row" type="button" id="add-org">+ Add organization</button>
+</section>
 
-<fieldset>
-  <legend>Polling</legend>
-  <span class="hint">The board is on screen while any browser tab is showing it, and for 15 minutes after. A closed tab, a background tab or a minimized window is off screen. Durations like 90s, 2m or 1h. The Refresh button on the board refreshes at any time.</span>
-  <div class="row3">
-    <label>Refresh while on screen<span class="hint">At least 10s.</span>
-      <input name="poll_interval" required placeholder="e.g. 2m" value="{{.PollInterval}}"></label>
-    <label>Refresh while off screen<span class="hint">0 turns it off, and showing the board again refreshes right away. Otherwise at least the on-screen interval.</span>
-      <input name="idle_poll_interval" placeholder="0" value="{{.IdlePollInterval}}"></label>
-    <label>Refresh time limit<span class="hint">A refresh still running after this is cut short and reports the sources it missed.</span>
-      <input name="refresh_timeout" required placeholder="e.g. 5m" value="{{.RefreshTimeout}}"></label>
-  </div>
-</fieldset>
+<section class="s-sec" data-sec="repos" data-title="Repositories" data-icon="git" id="repos">
+  <h2>Repositories</h2>
+  <p class="desc">Your PRs in these repos become tasks; PRs elsewhere go under Other repos. With a local checkout, the board also shows its worktrees and the plan files in each worktree's plans folder (default is 'plans'), with the ticket key anywhere in the file name, like MM-1234.md or 2026-10-07-MM-1234-sync.md.</p>
+  <div class="field"><div><label class="flabel" for="repos_dir">Repos folder</label><p class="hint">Full path, or starting with ~/ for your home folder. A repo's local checkout without a leading / or ~/ is inside this folder. Default is ~/src.</p></div>
+    <div><input class="in mono" id="repos_dir" name="repos_dir" placeholder="~/src" value="{{shortHome .ReposDir}}"></div></div>
+  {{range .Repos}}{{template "repo" (repoRow $.Config .)}}{{end}}
+  <button class="btn add-row" type="button" id="add-repo">+ Add repository</button>
+</section>
 
-<fieldset>
-  <legend>Sessions</legend>
-  <label>Terminal command<span class="hint">Runs on this machine for Start or Open in a terminal, which only a browser on this machine is offered, e.g. a new terminal window. One argument per line; {target} becomes a tmux session showing the task's window, so tmux attach -t {target} opens it. Leave empty to offer only the browser terminal.</span>
-    <textarea name="attach_command" rows="4" placeholder="e.g. gnome-terminal&#10;--&#10;tmux&#10;attach&#10;-t&#10;{target}">{{join .AttachCommand "\n"}}</textarea></label>
-  <label>Agent command<span class="hint">Typed into a new tmux window when you start a session or a review. {key} becomes the ticket key. Default is 'claude'.</span>
-    <input name="agent_command" placeholder="claude" value="{{.AgentCommand}}"></label>
-  <label>Resume command<span class="hint">Typed instead when a task or review already has a worktree. Default is 'claude --continue', or the agent command if you changed it.</span>
-    <input name="agent_resume_command" placeholder="claude --continue" value="{{.AgentResume}}"></label>
-  <div class="row2">
-    <label>tmux session name<span class="hint">Task and review windows open in this session, which is started if needed. Default is 'taskboard'.</span>
-      <input name="tmux_session" placeholder="taskboard" value="{{.TmuxSession}}"></label>
-    <label>Worktree folder<span class="hint">Full path, or starting with ~/ for your home folder. New worktrees go here, as repo-KEY. Leave empty to put each next to its repo's checkout.</span>
-      <input name="worktree_dir" placeholder="next to each checkout" value="{{shortHome .WorktreeDir}}"></label>
-  </div>
-  <label>Links in the worktree folder<span class="hint">One full path (or ~/ path) per line. Each is linked into the worktree folder under its own name, for builds that expect a sibling checkout, e.g. ../enterprise.</span>
-    <textarea name="worktree_links" rows="2" placeholder="e.g. ~/src/enterprise">{{range $i, $l := .WorktreeLinks}}{{if $i}}{{"\n"}}{{end}}{{shortHome $l}}{{end}}</textarea></label>
-</fieldset>
+<section class="s-sec" data-sec="sessions" data-title="Sessions and worktrees" data-icon="term">
+  <h2>Sessions and worktrees</h2>
+  <p class="desc">How task terminals open, what runs in them, and where worktrees are created.</p>
+  <div class="field"><div><label class="flabel" for="attach_command">Terminal command</label><p class="hint">Runs on this machine for Start or Open in a terminal, which only a browser on this machine is offered, e.g. a new terminal window. One argument per line; {target} becomes a tmux session showing the task's window, so tmux attach -t {target} opens it. Leave empty to offer only the browser terminal.</p></div>
+    <div><textarea class="in mono" id="attach_command" name="attach_command" rows="4" spellcheck="false" placeholder="e.g. gnome-terminal&#10;--&#10;tmux&#10;attach&#10;-t&#10;{target}">{{join .AttachCommand "\n"}}</textarea></div></div>
+  <div class="field"><div><label class="flabel" for="agent_command">Agent command</label><p class="hint">Typed into a new tmux window when you start a session or a review. {key} becomes the ticket key. Default is 'claude'.</p></div>
+    <div><input class="in mono" id="agent_command" name="agent_command" placeholder="claude" value="{{.AgentCommand}}"></div></div>
+  <div class="field"><div><label class="flabel" for="agent_resume_command">Resume command</label><p class="hint">Typed instead when a task or review already has a worktree. Default is 'claude --continue', or the agent command if you changed it.</p></div>
+    <div><input class="in mono" id="agent_resume_command" name="agent_resume_command" placeholder="claude --continue" value="{{.AgentResume}}"></div></div>
+  <div class="field"><div><label class="flabel" for="tmux_session">tmux session name</label><p class="hint">Task and review windows open in this session, which is started if needed. Default is 'taskboard'.</p></div>
+    <div><input class="in short" id="tmux_session" name="tmux_session" placeholder="taskboard" value="{{.TmuxSession}}"></div></div>
+  <div class="field"><div><label class="flabel" for="worktree_dir">Worktree folder</label><p class="hint">Full path, or starting with ~/ for your home folder. New worktrees go here, as repo-KEY. Leave empty to put each next to its repo's checkout.</p></div>
+    <div><input class="in mono" id="worktree_dir" name="worktree_dir" placeholder="next to each checkout" value="{{shortHome .WorktreeDir}}"></div></div>
+  <div class="field"><div><label class="flabel" for="worktree_links">Links in the worktree folder</label><p class="hint">One full path (or ~/ path) per line. Each is linked into the worktree folder under its own name, for builds that expect a sibling checkout, e.g. ../enterprise.</p></div>
+    <div><textarea class="in mono" id="worktree_links" name="worktree_links" rows="2" spellcheck="false" placeholder="e.g. ~/src/enterprise">{{range $i, $l := .WorktreeLinks}}{{if $i}}{{"\n"}}{{end}}{{shortHome $l}}{{end}}</textarea></div></div>
+</section>
 
-<fieldset>
-  <legend>Server</legend>
-  <label>Listen address<span class="hint">host:port. There is no login on this address, so keep 127.0.0.1 and use the remote access address for other machines. Takes effect after a restart; running on {{$.Listen}}.</span>
-    <input name="listen" required placeholder="e.g. 127.0.0.1:8484" value="{{.Listen}}"></label>
-  <label>Extra hostnames<span class="hint">One per line, e.g. a Tailscale MagicDNS name. IP addresses and localhost always work; other hostnames are refused to block DNS rebinding.</span>
-    <textarea name="allowed_hosts" rows="2" placeholder="e.g. devbox.tailnet.ts.net">{{join .AllowedHosts "\n"}}</textarea></label>
-  <label>Remote access address<span class="hint">host:port for HTTPS that requires a client certificate, so other machines can use the board, sessions and browser terminal without SSH, e.g. 0.0.0.0:8443 or a Tailscale address. Create the certificates first with taskboard certs init. Leave empty for none. Takes effect after a restart{{with $.TLSListen}}; running on {{.}}{{end}}.</span>
-    <input name="tls_listen" placeholder="e.g. 0.0.0.0:8443" value="{{.TLSListen}}"></label>
-  <div class="row2">
-    <label>Certificate folder<span class="hint">Relative to the config file's folder, or a full path. Default is 'certs'. Takes effect after a restart.</span>
-      <input name="tls_dir" placeholder="certs" value="{{.TLSDir}}"></label>
-    <label>Revoked certificates<span class="hint">Serials from taskboard certs client, one per line. Refused right away.</span>
-      <textarea name="revoked_certs" rows="2" placeholder="e.g. 1f3a…">{{join .RevokedCerts "\n"}}</textarea></label>
-  </div>
-</fieldset>
+<section class="s-sec" data-sec="server" data-title="Server" data-icon="server">
+  <h2>Server</h2>
+  <p class="desc">Where taskboard listens and who may reach it.</p>
+  <div class="field"><div><label class="flabel" for="listen">Listen address</label><p class="hint">host:port. There is no login on this address, so keep 127.0.0.1 and use the remote access address for other machines. Takes effect after a restart; running on {{$.Listen}}.</p></div>
+    <div><input class="in mono" id="listen" name="listen" required placeholder="e.g. 127.0.0.1:8484" value="{{$.Listen}}"></div></div>
+  <div class="field"><div><label class="flabel" for="allowed_hosts">Extra hostnames</label><p class="hint">One per line, e.g. a Tailscale MagicDNS name. IP addresses and localhost always work; other hostnames are refused to block DNS rebinding.</p></div>
+    <div><textarea class="in mono" id="allowed_hosts" name="allowed_hosts" rows="2" spellcheck="false" placeholder="e.g. devbox.tailnet.ts.net">{{join .AllowedHosts "\n"}}</textarea></div></div>
+  <div class="field"><div><label class="flabel" for="tls_listen">Remote access address</label><p class="hint">host:port for HTTPS that requires a client certificate, so other machines can use the board, sessions and browser terminal without SSH, e.g. 0.0.0.0:8443 or a Tailscale address. Create the certificates first with taskboard certs init. Leave empty for none. Takes effect after a restart{{with $.TLSListen}}; running on {{.}}{{end}}.</p></div>
+    <div><input class="in mono" id="tls_listen" name="tls_listen" placeholder="e.g. 0.0.0.0:8443" value="{{$.TLSListen}}"></div></div>
+  <div class="field"><div><label class="flabel" for="tls_dir">Certificate folder</label><p class="hint">Relative to the config file's folder, or a full path. Default is 'certs'. Takes effect after a restart.</p></div>
+    <div><input class="in mono" id="tls_dir" name="tls_dir" placeholder="certs" value="{{.TLSDir}}"></div></div>
+  <div class="field"><div><label class="flabel" for="revoked_certs">Revoked certificates</label><p class="hint">Serials from taskboard certs client, one per line. Refused right away.</p></div>
+    <div><textarea class="in mono" id="revoked_certs" name="revoked_certs" rows="2" spellcheck="false" placeholder="e.g. 1f3a…">{{join .RevokedCerts "\n"}}</textarea></div></div>
+</section>
 
-<div class="actions">
-  <button class="primary" type="submit">Save</button>
-  <p id="status" role="status"></p>
-</div>
+<section class="s-sec" data-sec="appearance" data-title="Appearance" data-icon="theme">
+  <h2>Appearance</h2>
+  <p class="desc">Choose how taskboard looks.</p>
+  <div class="field"><div><div class="flabel" id="thLabel">Theme</div><p class="hint">Auto follows your system setting. This applies at once and is kept in this browser.</p></div>
+    <div><div class="seg" id="theme-seg" role="radiogroup" aria-labelledby="thLabel"></div></div></div>
+  <div class="field"><div><div class="flabel" id="embLabel">Source pages</div><p class="hint">Show the full GitHub and Jira pages in the Pull request and Jira tabs instead of a summary. Some sites block embedding, and you may need to be signed in.</p></div>
+    <div class="suffix"><button type="button" class="switch" id="embed_source_pages" role="switch" aria-checked="{{.EmbedSourcePages}}" aria-labelledby="embLabel"></button><span class="none" id="emb-text">{{if .EmbedSourcePages}}On{{else}}Off{{end}}</span></div></div>
+</section>
 </form>
 {{end}}
+      </div>
+    </div>
+    <div class="s-foot">
+      <span class="note" id="status" role="status"></span>
+      <button type="button" class="btn" id="reset" disabled>Reset</button>
+      <button type="submit" class="btn primary" id="save" form="settings" disabled>Save changes</button>
+    </div>
+  </section>
+</div>
 
 <template id="repo-row">{{template "repo" .NewRepo}}</template>
 <template id="org-row">{{template "org" ""}}</template>
 
-<script>
-const form = document.getElementById("settings");
-const status = document.getElementById("status");
-const repos = document.getElementById("repos");
-const val = name => form.elements[name].value.trim();
-const lines = name => val(name).split("\n").map(s => s.trim()).filter(Boolean);
-const orgs = document.getElementById("orgs");
-for (const [button, template] of [["add-repo", "repo-row"], ["add-org", "org-row"]]) {
-  const add = document.getElementById(button);
-  add.addEventListener("click", () => {
-    add.before(document.getElementById(template).content.cloneNode(true));
-    add.previousElementSibling.querySelector("input").focus();
-  });
-}
-function labelRemove(row) {
-  const name = row.querySelector("[data-field=name]").value.trim() || (row.classList.contains("org") ? "this organization" : "this repo");
-  const label = row.classList.contains("removed") ? "Keep " + name : "Remove " + name;
-  const button = row.querySelector(".remove");
-  button.title = label;
-  button.setAttribute("aria-label", label);
-}
-for (const section of [repos, orgs]) {
-  section.addEventListener("input", e => {
-    if (!e.target.dataset.field) return;
-    e.target.title = e.target.value;
-    if (e.target.dataset.field === "name") labelRemove(e.target.closest(".repo"));
-  });
-  section.addEventListener("click", e => {
-    if (!e.target.closest(".remove")) return;
-    const row = e.target.closest(".repo");
-    const inputs = row.querySelectorAll("input");
-    if (![...inputs].some(i => i.value.trim())) return row.remove();
-    const removed = row.classList.toggle("removed");
-    for (const i of inputs) i.disabled = removed;
-    labelRemove(row);
-  });
-}
-form.addEventListener("submit", async e => {
-  e.preventDefault();
-  const cfg = {
-    listen: val("listen"),
-    allowed_hosts: lines("allowed_hosts"),
-    tls_listen: val("tls_listen"),
-    tls_dir: val("tls_dir"),
-    revoked_certs: lines("revoked_certs"),
-    poll_interval: val("poll_interval"),
-    idle_poll_interval: val("idle_poll_interval") || "0s",
-    refresh_timeout: val("refresh_timeout"),
-    project_keys: val("project_keys").split(/[\s,]+/).filter(Boolean),
-    merged_pr_limit: Number(val("merged_pr_limit")),
-    done_days: Number(val("done_days")),
-    attach_command: lines("attach_command"),
-    agent_command: val("agent_command"),
-    agent_resume_command: val("agent_resume_command"),
-    tmux_session: val("tmux_session"),
-    repos_dir: val("repos_dir"),
-    worktree_dir: val("worktree_dir"),
-    worktree_links: lines("worktree_links"),
-    github: { organizations: [...orgs.querySelectorAll(".org:not(.removed) [data-field=name]")].map(i => i.value.trim()).filter(Boolean) },
-    jira: { base_url: val("jira.base_url"), jql: val("jira.jql") },
-    repos: [...repos.querySelectorAll(".repo:not(.removed)")].map(row => {
-      const f = n => row.querySelector(`[data-field=${n}]`).value.trim();
-      return { name: f("name"), path: f("path"), plans_dir: f("plans_dir"), base_branch: f("base_branch") };
-    }).filter(r => r.name || r.path),
-  };
-  const button = form.querySelector("[type=submit]");
-  button.disabled = true;
-  status.className = "";
-  status.textContent = "Saving";
-  try {
-    const res = await fetch("/settings", {
-      method: "POST",
-      headers: { "X-Taskboard": "1", "Content-Type": "application/json" },
-      body: JSON.stringify(cfg),
-    });
-    if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
-    const { restart } = await res.json();
-    for (const row of form.querySelectorAll(".repo.removed")) row.remove();
-    status.className = "ok";
-    status.textContent = "Saved. The board is refreshing." + (restart ? " Restart taskboard to use the new listen address." : "");
-  } catch (err) {
-    status.className = "error";
-    status.textContent = "Not saved: " + err.message;
-  } finally {
-    button.disabled = false;
-  }
-});
-</script>
+<script id="railboot" type="application/json">{{.Rail}}</script>
+<script src="{{asset "rail.js"}}"></script>
+<script src="{{asset "settings.js"}}"></script>
 </body>
 </html>
 
-{{define "repo"}}{{$plans := .PlansDir}}{{$path := .Path}}<div class="repo">
-  <label class="repo-name">GitHub repo<input data-field="name" placeholder="e.g. owner/repo" value="{{.Name}}" title="{{.Name}}"></label>
-  <label class="repo-plans">Plans folder<input data-field="plans_dir" placeholder="plans" value="{{$plans}}" title="{{$plans}}"></label>
-  <button class="icon remove" type="button" title="Remove {{or .Name "this repo"}}" aria-label="Remove {{or .Name "this repo"}}">
-    <svg class="trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><path d="M10 11v6M14 11v6"/></svg>
-    <svg class="undo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
-  </button>
-  <label class="repo-path">Local checkout<input data-field="path" placeholder="optional, e.g. repo or ~/src/repo" value="{{$path}}" title="{{$path}}"></label>
-  <label class="repo-base">Base branch<input data-field="base_branch" placeholder="origin/HEAD" value="{{.BaseBranch}}" title="{{.BaseBranch}}"></label>
+{{define "repo"}}{{$plans := .PlansDir}}{{$path := .Path}}<div class="repo-row repo">
+  <label class="repo-name">GitHub repo<input class="in mono" data-field="name" placeholder="e.g. owner/repo" value="{{.Name}}" title="{{.Name}}"></label>
+  <label class="repo-path">Local checkout<input class="in mono" data-field="path" placeholder="optional, e.g. repo or ~/src/repo" value="{{$path}}" title="{{$path}}"></label>
+  <button class="btn icon remove" type="button" title="Remove {{or .Name "this repo"}}" aria-label="Remove {{or .Name "this repo"}}"><span class="trash"></span><span class="undo"></span></button>
+  <label class="repo-plans">Plans folder<input class="in mono" data-field="plans_dir" placeholder="plans" value="{{$plans}}" title="{{$plans}}"></label>
+  <label class="repo-base">Base branch<input class="in mono" data-field="base_branch" placeholder="origin/HEAD" value="{{.BaseBranch}}" title="{{.BaseBranch}}"></label>
 </div>{{end}}
 
-{{define "org"}}<div class="repo org">
-  <label class="repo-name">Organization or user<input data-field="name" placeholder="e.g. mattermost" value="{{.}}" title="{{.}}"></label>
-  <button class="icon remove" type="button" title="Remove {{or . "this organization"}}" aria-label="Remove {{or . "this organization"}}">
-    <svg class="trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><path d="M10 11v6M14 11v6"/></svg>
-    <svg class="undo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
-  </button>
+{{define "org"}}<div class="repo-row repo org">
+  <label class="repo-name">Organization or user<input class="in mono" data-field="name" placeholder="e.g. mattermost" value="{{.}}" title="{{.}}"></label>
+  <button class="btn icon remove" type="button" title="Remove {{or . "this organization"}}" aria-label="Remove {{or . "this organization"}}"><span class="trash"></span><span class="undo"></span></button>
 </div>{{end}}

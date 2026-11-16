@@ -35,6 +35,7 @@ type Config struct {
 	Jira             JiraConfig   `json:"jira"`
 	Repos            []RepoConfig `json:"repos"`
 	GitHub           GitHubConfig `json:"github,omitzero"`
+	EmbedSourcePages bool         `json:"embed_source_pages,omitempty"`
 
 	keyRE *regexp.Regexp
 }

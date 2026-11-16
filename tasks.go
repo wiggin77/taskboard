@@ -120,8 +120,8 @@ func (t Task) doneSince(cutoff time.Time, recentlyResolved bool) bool {
 }
 
 type Stop struct {
-	Label string
-	State string
+	Label string `json:"label"`
+	State string `json:"state"`
 }
 
 func (t Task) Track() []Stop {
@@ -307,15 +307,15 @@ type EpicGroup struct {
 
 // EpicChild is read-only. OnBoard children also have a full row in a stage section, which holds their actions.
 type EpicChild struct {
-	Key        string
-	Summary    string
-	JiraURL    string
-	Status     string
-	Done       bool
-	Assignee   string
-	OnBoard    bool
-	StageLabel string
-	Tone       string
+	Key        string `json:"key"`
+	Summary    string `json:"summary"`
+	JiraURL    string `json:"url"`
+	Status     string `json:"status,omitempty"`
+	Done       bool   `json:"done,omitempty"`
+	Assignee   string `json:"assignee,omitempty"`
+	OnBoard    bool   `json:"onBoard,omitempty"`
+	StageLabel string `json:"stage,omitempty"`
+	Tone       string `json:"tone,omitempty"`
 }
 
 // buildEpics expects tasks in board order. Children come from both the tasks' parents and the

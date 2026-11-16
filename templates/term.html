@@ -1,14 +1,10 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-{{template "theme"}}
+{{template "head"}}
 <title>{{.ID}}{{with .Title}} · {{.}}{{end}}</title>
 <link rel="stylesheet" href="/static/xterm.css">
 <style>
-{{template "tokens"}}
-{{template "actionstyle"}}
 html,body{height:100%}
 body{max-width:none;margin:0;padding:0;background:#0F1318;overflow:hidden}
 #term{position:absolute;inset:0;padding:6px 0 0 8px}

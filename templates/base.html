@@ -1,0 +1,65 @@
+{{define "theme"}}<script>
+(() => {
+  const key = "taskboard.theme";
+  const order = ["auto", "light", "dark"];
+  const labels = { auto: "Auto", light: "Light", dark: "Dark" };
+  const root = document.documentElement;
+  const current = () => root.dataset.theme ?? "auto";
+  function apply(t) {
+    if (t === "light" || t === "dark") root.dataset.theme = t;
+    else delete root.dataset.theme;
+    const label = "Theme: " + labels[current()];
+    for (const b of document.querySelectorAll(".theme")) {
+      b.title = label;
+      b.setAttribute("aria-label", label + ". Change theme");
+    }
+    for (const n of document.querySelectorAll("[data-theme-label]")) n.textContent = label;
+    document.dispatchEvent(new CustomEvent("themechange", { detail: current() }));
+  }
+  function set(t) {
+    apply(t);
+    try {
+      if (t === "auto") localStorage.removeItem(key);
+      else localStorage.setItem(key, t);
+    } catch {}
+  }
+  function load() {
+    let t = null;
+    try { t = localStorage.getItem(key); } catch {}
+    apply(t);
+  }
+  window.taskboardTheme = { get: current, set, refresh: () => apply(root.dataset.theme ?? null) };
+  load();
+  addEventListener("DOMContentLoaded", load);
+  addEventListener("storage", e => { if (e.key === key || e.key === null) apply(e.newValue); });
+  document.addEventListener("click", e => {
+    if (!e.target.closest(".theme")) return;
+    set(order[(order.indexOf(current()) + 1) % order.length]);
+  });
+})();
+</script>{{end}}
+
+{{define "railinit"}}<script>
+try { if (localStorage.getItem("taskboard.rail") === "wide") document.documentElement.dataset.rail = "wide"; } catch {}
+</script>{{end}}
+
+{{define "head"}}<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+{{template "theme"}}
+{{template "railinit"}}
+<link rel="stylesheet" href="{{asset "app.css"}}">{{end}}
+
+{{define "tabs"}}<script>
+// A plain link to a named tab reloads it; window.open with no URL just finds it.
+document.addEventListener("click", e => {
+  const a = e.target.closest("a[data-tab]");
+  if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const w = window.open("", a.target);
+  if (!w) return;
+  e.preventDefault();
+  let blank = false;
+  try { blank = w.location.href === "about:blank"; } catch {}
+  if (blank) w.location.href = a.href;
+  else w.focus();
+});
+</script>{{end}}

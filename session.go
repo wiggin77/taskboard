@@ -273,19 +273,19 @@ func baseRef(ctx context.Context, r RepoConfig) (string, error) {
 
 // openWindow types the command into the window's shell, so quitting the agent leaves a shell instead of closing the window.
 func openWindow(ctx context.Context, cfg *Config, key, dir, command string) (string, error) {
-	const format = "#{session_name}:#{window_index}"
-	var out []byte
-	var err error
 	session := cfg.tmuxSession()
-	if _, herr := runCmd(ctx, "", "tmux", "has-session", "-t", "="+session); herr != nil {
-		out, err = runCmd(ctx, "", "tmux", "new-session", "-d", "-s", session, "-n", key, "-c", dir, "-P", "-F", format)
-	} else {
-		out, err = runCmd(ctx, "", "tmux", "new-window", "-d", "-t", "="+session+":", "-n", key, "-c", dir, "-P", "-F", format)
-	}
+	target, err := newWindow(ctx, session, key, dir, nil)
 	if err != nil {
 		return "", err
 	}
-	target := strings.TrimSpace(string(out))
+	if !windowStartedIn(ctx, target, dir) {
+		// A tmux server started in a folder that was deleted since starts every window there, whatever -c
+		// says. Only a command that changes folder itself gets the shell into the worktree.
+		runCmd(ctx, "", "tmux", "kill-window", "-t", target)
+		if target, err = newWindow(ctx, session, key, dir, inFolderShell(ctx, dir)); err != nil {
+			return "", err
+		}
+	}
 	if command == "" {
 		return target, nil
 	}
@@ -294,6 +294,57 @@ func openWindow(ctx context.Context, cfg *Config, key, dir, command string) (str
 	}
 	_, err = runCmd(ctx, "", "tmux", "send-keys", "-t", target, "Enter")
 	return target, err
+}
+
+// newWindow adds a window to the session, or makes the session when it does not exist. A tmux server that
+// this call starts keeps the folder it starts in for good, so it starts in the home folder, which is never
+// removed. A worktree or the folder taskboard runs in can be.
+func newWindow(ctx context.Context, session, key, dir string, shell []string) (string, error) {
+	const format = "#{session_name}:#{window_index}"
+	args := []string{"new-session", "-d", "-s", session}
+	serverDir := ""
+	if _, err := runCmd(ctx, "", "tmux", "has-session", "-t", "="+session); err == nil {
+		args = []string{"new-window", "-d", "-t", "=" + session + ":"}
+	} else if home, err := os.UserHomeDir(); err == nil {
+		serverDir = home
+	}
+	args = append(args, "-n", key, "-c", dir, "-P", "-F", format)
+	out, err := runCmd(ctx, serverDir, "tmux", append(args, shell...)...)
+	return strings.TrimSpace(string(out)), err
+}
+
+// windowStartedIn reports whether the window's pane runs in dir. The pane's shell takes a moment to change
+// folder, so it asks a few times. A wrong answer only costs a window made again.
+func windowStartedIn(ctx context.Context, target, dir string) bool {
+	want, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return true
+	}
+	for range 5 {
+		out, err := runCmd(ctx, "", "tmux", "display-message", "-p", "-t", target, "#{pane_current_path}")
+		if got, gerr := filepath.EvalSymlinks(strings.TrimSpace(string(out))); err == nil && gerr == nil && got == want {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
+}
+
+// inFolderShell is the command for a window that goes to dir first and then becomes the user's login
+// shell, like the window tmux makes without a command. It passes dir as an argument, so no quoting applies.
+func inFolderShell(ctx context.Context, dir string) []string {
+	shell := ""
+	if out, err := runCmd(ctx, "", "tmux", "show-options", "-gv", "default-shell"); err == nil {
+		shell = strings.TrimSpace(string(out))
+	}
+	if shell == "" {
+		shell = os.Getenv("SHELL")
+	}
+	if shell == "" {
+		shell = "/bin/sh"
+	}
+	// sh warns once about the folder it inherited, so the screen is cleared before the shell starts.
+	return []string{"sh", "-c", `cd -- "$1" && printf '\033[H\033[2J\033[3J' && exec "$2" -l`, "sh", dir, shell}
 }
 
 const (
@@ -308,7 +359,13 @@ func openLinked(ctx context.Context, target string) (string, error) {
 	b := make([]byte, 4)
 	rand.Read(b)
 	name := "tb-" + hex.EncodeToString(b)
-	if _, err := runCmd(ctx, "", "tmux", "new-session", "-d", "-t", "="+session, "-s", name); err != nil {
+	// Without -c the session starts in taskboard's own folder, and a window or pane the user opens from
+	// the attached terminal would start there instead of in the worktree.
+	args := []string{"new-session", "-d", "-t", "=" + session, "-s", name}
+	if dir := windowDir(ctx, target); dir != "" {
+		args = append(args, "-c", dir)
+	}
+	if _, err := runCmd(ctx, "", "tmux", args...); err != nil {
 		return "", err
 	}
 	for _, args := range [][]string{
@@ -322,6 +379,17 @@ func openLinked(ctx context.Context, target string) (string, error) {
 		}
 	}
 	return name, nil
+}
+
+// windowDir is the folder the window's pane started in, which is the worktree for windows taskboard opened.
+func windowDir(ctx context.Context, target string) string {
+	for _, format := range []string{"#{pane_start_path}", "#{pane_current_path}"} {
+		out, err := runCmd(ctx, "", "tmux", "display-message", "-p", "-t", target, format)
+		if dir := strings.TrimSpace(string(out)); err == nil && dir != "" {
+			return dir
+		}
+	}
+	return ""
 }
 
 func closeLinked(name string) {

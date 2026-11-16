@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -26,49 +28,25 @@ import (
 var templateFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
-	"ageTone":      func(t time.Time) string { return ageTone(t, time.Now()) },
-	"dateLabel":    func(t time.Time) string { return dateLabel(t, time.Now()) },
-	"isToday":      func(t time.Time) bool { return isToday(t, time.Now()) },
-	"iso":          func(t time.Time) string { return t.Format(time.RFC3339) },
-	"slug":         slug,
-	"join":         strings.Join,
-	"shortHome":    shortenHome,
-	"taskControls": taskControls,
-	"prControls":   prControls,
-	"repoRow":      repoRow,
-	"row":          func(t Task, d indexData) taskRow { return taskRow{t, d} },
-	"prRow":        func(l PRLink, d indexData, canAdd bool) prRow { return prRow{l, d, canAdd} },
+	"asset":     assetURL,
+	"join":      strings.Join,
+	"shortHome": shortenHome,
+	"repoRow":   repoRow,
 }).ParseFS(templateFS, "templates/*.html"))
+
+// assetURL names a file in static/ with a version taken from its content, so a browser that cached an
+// older build of the file fetches the new one.
+func assetURL(name string) string {
+	b, err := staticFS.ReadFile("static/" + name)
+	if err != nil {
+		return "/static/" + name
+	}
+	sum := sha256.Sum256(b)
+	return "/static/" + name + "?v=" + hex.EncodeToString(sum[:4])
+}
 
 func slug(name string) string {
 	return strings.ReplaceAll(strings.ToLower(name), " ", "-")
-}
-
-func ageTone(t, now time.Time) string {
-	switch age := now.Sub(t); {
-	case age > 7*24*time.Hour:
-		return "old"
-	case age > 2*24*time.Hour:
-		return "stale"
-	}
-	return "fresh"
-}
-
-func isToday(t, now time.Time) bool {
-	ty, tm, td := t.In(now.Location()).Date()
-	ny, nm, nd := now.Date()
-	return ty == ny && tm == nm && td == nd
-}
-
-// For today it returns just "today"; templates add the time so the browser can format it.
-func dateLabel(t, now time.Time) string {
-	switch {
-	case isToday(t, now):
-		return "today"
-	case t.In(now.Location()).Year() == now.Year():
-		return t.In(now.Location()).Format("Jan 2")
-	}
-	return t.In(now.Location()).Format("Jan 2, 2006")
 }
 
 type server struct {
@@ -92,67 +70,30 @@ const (
 
 var sectionOrder = []string{groupNeedsYou, sectionReviews, groupWaiting, groupInProgress, groupCleanup, groupEpics, groupNotStarted, sectionOtherRepos, groupDone}
 
-type section struct {
-	Name   string
-	Legend bool
-	Tasks  []Task
-	Epics  []EpicGroup
-	PRs    []PRLink
-	CanAdd bool
-}
-
-func (s section) Count() int { return len(s.Tasks) + len(s.Epics) + len(s.PRs) }
-
-type taskRow struct {
-	Task
-	Page indexData
-}
-
-type prRow struct {
-	PRLink
-	Page   indexData
-	CanAdd bool
-}
-
-type navItem struct {
-	Name  string
-	Count int
-	Tone  string
-}
-
-type indexData struct {
-	Sections       []section
-	Nav            []navItem
-	Errors         []string
-	Updated        time.Time
-	Refreshing     bool
-	Version        string
-	RefreshSeconds int
-	Native         bool
-	CanAct         bool
-	Stations       []string
-	Highlights     []string
-	Highlighted    map[string]bool
-	EpicGroups     map[string]bool
+// abilities is what the requesting browser may do. Native terminals open on the taskboard machine, so only
+// a local browser gets them; CanAct covers the browser terminal and every other change.
+type abilities struct {
+	CanAct bool
+	Native bool
 }
 
 // controls says which session buttons a row shows; an empty ID shows none. Native buttons open a terminal
 // on the taskboard machine; web ones open the browser terminal.
 type controls struct {
-	ID      string
-	Path    string
-	Session bool
-	Native  bool
-	Web     bool
-	Stop    bool
-	Start   string
-	Clean   string
-	Repo    string
-	Clone   string
-	Jira    string
+	ID      string `json:"id"`
+	Path    string `json:"path,omitempty"`
+	Session bool   `json:"session,omitempty"`
+	Native  bool   `json:"native,omitempty"`
+	Web     bool   `json:"web,omitempty"`
+	Stop    bool   `json:"stop,omitempty"`
+	Start   string `json:"start,omitempty"`
+	Clean   string `json:"clean,omitempty"`
+	Repo    string `json:"repo,omitempty"`
+	Clone   string `json:"clone,omitempty"`
+	Jira    string `json:"jira,omitempty"`
 }
 
-func taskControls(t Task, d indexData) controls {
+func taskControls(t Task, d abilities) controls {
 	c := controls{ID: t.Key, Session: t.Session != nil}
 	if d.CanAct && t.NoTicket && t.PR != nil && t.Stage != StageDone {
 		c.Jira = "Create Jira ticket"
@@ -178,7 +119,7 @@ func taskControls(t Task, d indexData) controls {
 	return c
 }
 
-func prControls(p PRLink, d indexData) controls {
+func prControls(p PRLink, d abilities) controls {
 	if p.ReviewName == "" {
 		return controls{}
 	}
@@ -209,6 +150,7 @@ func prControls(p PRLink, d indexData) controls {
 }
 
 type settingsData struct {
+	Rail       railState
 	Config     *Config
 	ConfigPath string
 	Listen     string
@@ -237,6 +179,8 @@ func newServer(board *Board, configPath string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.HandleFunc("GET /version", s.version)
+	mux.HandleFunc("GET /state", s.state)
+	mux.HandleFunc("GET /detail", s.detail)
 	mux.HandleFunc("GET /plan/{key}", s.plan)
 	mux.HandleFunc("POST /attach/{key}", s.attach)
 	mux.HandleFunc("POST /start/{key}", s.start)
@@ -280,61 +224,46 @@ func (s *server) checkHost(next http.Handler) http.Handler {
 	})
 }
 
-func (s *server) index(w http.ResponseWriter, r *http.Request) {
+func (s *server) abilitiesOf(r *http.Request, cfg *Config) abilities {
+	access := s.accessOf(r)
+	return abilities{CanAct: access >= remote, Native: len(cfg.AttachCommand) > 0 && access == local}
+}
+
+func (s *server) viewState(r *http.Request) viewState {
 	cfg := s.board.Config()
+	return buildState(s.board.Snapshot(), cfg, s.abilitiesOf(r, cfg), s.board.highlights.list(), s.board.Refreshing())
+}
+
+type indexPage struct {
+	State viewState
+}
+
+func (s *server) index(w http.ResponseWriter, r *http.Request) {
 	s.board.Viewed()
-	snap := s.board.Snapshot()
-	byGroup := map[string][]Task{}
-	for _, t := range snap.Tasks {
-		byGroup[taskGroup(t)] = append(byGroup[taskGroup(t)], t)
+	render(w, r, "index.html", indexPage{State: s.viewState(r)})
+}
+
+// state is the page's data. The page asks for it again when /version reports a new version.
+func (s *server) state(w http.ResponseWriter, r *http.Request) {
+	s.board.Viewed()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.viewState(r))
+}
+
+// detail answers for one row of the board. It runs acli and gh on the user's behalf and returns text from
+// Jira and GitHub that the board does not show, so it needs the same access as the actions do.
+func (s *server) detail(w http.ResponseWriter, r *http.Request) {
+	if s.accessOf(r) < remote {
+		http.Error(w, "details need a browser on the taskboard machine or a client certificate", http.StatusForbidden)
+		return
 	}
-	data := indexData{
-		Errors:         snap.Errors,
-		Updated:        snap.Updated,
-		RefreshSeconds: int(cfg.PollInterval.Seconds()),
-		Refreshing:     s.board.Refreshing(),
-		Version:        snap.Version,
-		Native:         len(cfg.AttachCommand) > 0 && s.accessOf(r) == local,
-		CanAct:         s.accessOf(r) >= remote,
-		Stations:       stations,
-		Highlights:     s.board.highlights.list(),
-		Highlighted:    map[string]bool{},
-		EpicGroups:     map[string]bool{},
+	req, ok := s.board.detailFor(r.URL.Query().Get("id"))
+	if !ok {
+		http.NotFound(w, r)
+		return
 	}
-	for _, id := range data.Highlights {
-		data.Highlighted[id] = true
-	}
-	for _, e := range snap.Epics {
-		data.EpicGroups[e.Task.Key] = true
-	}
-	legend := true
-	for _, name := range sectionOrder {
-		sec := section{Name: name, Tasks: byGroup[name]}
-		switch name {
-		case groupEpics:
-			sec = section{Name: name, Epics: snap.Epics}
-		case sectionReviews:
-			sec = section{Name: name, PRs: snap.Reviews}
-		case sectionOtherRepos:
-			sec = section{Name: name, PRs: snap.OtherPRs, CanAdd: data.CanAct}
-		}
-		if sec.Count() == 0 {
-			continue
-		}
-		if sec.PRs == nil {
-			sec.Legend, legend = legend, false
-		}
-		data.Sections = append(data.Sections, sec)
-		item := navItem{Name: name, Count: sec.Count()}
-		if name == groupNeedsYou {
-			item.Tone = "needs"
-		}
-		data.Nav = append(data.Nav, item)
-	}
-	if data.Refreshing {
-		data.RefreshSeconds = 5
-	}
-	render(w, r, "index.html", data)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.board.Detail(req))
 }
 
 func updatedLabel(t time.Time) string {
@@ -728,7 +657,7 @@ func (s *server) settings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.board.Config()
-	render(w, r, "settings.html", settingsData{Config: cfg, NewRepo: repoRow(cfg, RepoConfig{}), ConfigPath: s.configPath, Listen: s.listen, TLSListen: s.tlsListen})
+	render(w, r, "settings.html", settingsData{Rail: buildRail(s.viewState(r)), Config: cfg, NewRepo: repoRow(cfg, RepoConfig{}), ConfigPath: s.configPath, Listen: s.listen, TLSListen: s.tlsListen})
 }
 
 func (s *server) saveSettings(w http.ResponseWriter, r *http.Request) {

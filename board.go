@@ -36,6 +36,11 @@ type Board struct {
 	jiraDetails  map[string]jiraDetail
 	updatedCheck time.Time
 
+	// details caches what the detail pane fetches on demand; loadJira and loadPR are replaced in tests.
+	details  detailCache
+	loadJira func(ctx context.Context, key string) (JiraDetail, error)
+	loadPR   func(ctx context.Context, repo string, number int) (PRDetail, error)
+
 	wake chan struct{}
 
 	highlights *highlights
@@ -61,6 +66,9 @@ func NewBoard(cfg *Config) *Board {
 		doneIssues:    map[string]JiraIssue{},
 		missingIssues: map[string]bool{},
 		jiraDetails:   map[string]jiraDetail{},
+		details:       newDetailCache(),
+		loadJira:      jiraView,
+		loadPR:        prView,
 		cachesReset:   time.Now(),
 		wake:          make(chan struct{}, 1),
 		highlights:    &highlights{ids: map[string]bool{}},
