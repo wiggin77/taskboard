@@ -1473,7 +1473,7 @@ func TestSettingsPage(t *testing.T) {
 		t.Fatalf("loopback: %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{`name="repos_dir" placeholder="~/src"`, `value="1m"`, ">tmux\nattach\n-t\n{target}</textarea>", `value="mattermost/mattermost"`, `value="MM"`, `id="orgs"`, `id="add-org"`, `data-field="name" placeholder="e.g. mattermost" value="acme"`, `id="auto_refresh" role="switch" aria-checked="true"`} {
+	for _, want := range []string{`name="repos_dir" placeholder="~/src"`, `value="1m"`, ">tmux\nattach\n-t\n{target}</textarea>", `value="mattermost/mattermost"`, `value="MM"`, `id="orgs"`, `id="add-org"`, `data-field="name" placeholder="e.g. mattermost" value="acme"`, `<input type="checkbox" id="auto_refresh" checked>`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("settings page missing %q", want)
 		}
@@ -3212,8 +3212,8 @@ func TestEmbedSetting(t *testing.T) {
 	req.RemoteAddr = "127.0.0.1:1"
 	rec := httptest.NewRecorder()
 	newServer(board, "/tmp/taskboard.json").ServeHTTP(rec, req)
-	if !strings.Contains(rec.Body.String(), `id="embed_source_pages" role="switch" aria-checked="true"`) {
-		t.Error("settings page should show the switch as on")
+	if !strings.Contains(rec.Body.String(), `<input type="checkbox" id="embed_source_pages" checked>`) {
+		t.Error("settings page should show the checkbox as checked")
 	}
 }
 

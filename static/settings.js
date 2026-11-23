@@ -86,15 +86,7 @@ for (const section of [$("#repos"), $("#orgs")]) {
 }
 
 /* Appearance */
-for (const [sw, text] of [["#embed_source_pages", "#emb-text"], ["#auto_refresh", "#auto-text"]]) {
-  const el = $(sw);
-  el.addEventListener("click", () => {
-    const on = el.getAttribute("aria-checked") !== "true";
-    el.setAttribute("aria-checked", on);
-    $(text).textContent = on ? "On" : "Off";
-    markDirty();
-  });
-}
+for (const sel of ["#embed_source_pages", "#auto_refresh"]) $(sel).addEventListener("change", markDirty);
 const embed = $("#embed_source_pages");
 const THEMES = [["auto", "Auto", ICONS.autoS], ["light", "Light", ICONS.sunS], ["dark", "Dark", ICONS.moonS]];
 function drawThemes() {
@@ -119,7 +111,7 @@ function buildConfig() {
     tls_dir: val("tls_dir"),
     revoked_certs: lines("revoked_certs"),
     poll_interval: val("poll_interval"),
-    manual_refresh: $("#auto_refresh").getAttribute("aria-checked") !== "true",
+    manual_refresh: !$("#auto_refresh").checked,
     refresh_timeout: val("refresh_timeout"),
     project_keys: val("project_keys").split(/[\s,]+/).filter(Boolean),
     merged_pr_days: Number(val("merged_pr_days")),
@@ -131,7 +123,7 @@ function buildConfig() {
     repos_dir: val("repos_dir"),
     worktree_dir: val("worktree_dir"),
     worktree_links: lines("worktree_links"),
-    embed_source_pages: embed.getAttribute("aria-checked") === "true",
+    embed_source_pages: embed.checked,
     github: {
       organizations: $$("#orgs .org:not(.removed) [data-field=name]").map(i => i.value.trim()).filter(Boolean),
       ignore_assigned_authors: val("github.ignore_assigned_authors").split(/[\s,]+/).filter(Boolean),

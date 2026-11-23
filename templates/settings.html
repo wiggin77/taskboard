@@ -25,8 +25,8 @@
 <section class="s-sec" data-sec="sync" data-title="Sync" data-icon="sync">
   <h2>Sync</h2>
   <p class="desc">Control how often the board refreshes from GitHub and Jira. The board is on screen while any browser tab is showing it, and for 90 seconds after. A closed tab, a background tab or a minimized window is off screen. Use durations like 90s, 5m or 1h. The Refresh button on the board refreshes at any time.</p>
-  <div class="field"><div><div class="flabel" id="autoLabel">Refresh automatically</div><p class="hint">While the board is on screen, and as soon as it is shown again if the data is older than the interval. Never while it is off screen. When off, the board refreshes only when you press Refresh, start, stop or clean up a session, or save settings.</p></div>
-    <div class="suffix"><button type="button" class="switch" id="auto_refresh" role="switch" aria-checked="{{not .ManualRefresh}}" aria-labelledby="autoLabel"></button><span class="none" id="auto-text">{{if .ManualRefresh}}Off{{else}}On{{end}}</span></div></div>
+  <div class="field"><div><label class="flabel" for="auto_refresh">Refresh automatically</label><p class="hint">While the board is on screen, and as soon as it is shown again if the data is older than the interval. Never while it is off screen. When off, the board refreshes only when you press Refresh, start, stop or clean up a session, or save settings.</p></div>
+    <div class="check"><input type="checkbox" id="auto_refresh"{{if not .ManualRefresh}} checked{{end}}></div></div>
   <div class="field"><div><label class="flabel" for="poll_interval">Refresh interval</label><p class="hint">How often to refresh automatically. At least 1m.</p></div>
     <div><input class="in short" id="poll_interval" name="poll_interval" required placeholder="e.g. 5m" value="{{.PollInterval}}"></div></div>
   <div class="field"><div><label class="flabel" for="refresh_timeout">Refresh time limit</label><p class="hint">A refresh still running after this is cut short and reports the sources it missed.</p></div>
@@ -105,8 +105,8 @@
   <p class="desc">Choose how taskboard looks.</p>
   <div class="field"><div><div class="flabel" id="thLabel">Theme</div><p class="hint">Auto follows your system setting. This applies at once and is kept in this browser.</p></div>
     <div><div class="seg" id="theme-seg" role="radiogroup" aria-labelledby="thLabel"></div></div></div>
-  <div class="field"><div><div class="flabel" id="embLabel">Source pages</div><p class="hint">Show the full GitHub and Jira pages in the Pull request and Jira tabs instead of a summary. Some sites block embedding, and you may need to be signed in.</p></div>
-    <div class="suffix"><button type="button" class="switch" id="embed_source_pages" role="switch" aria-checked="{{.EmbedSourcePages}}" aria-labelledby="embLabel"></button><span class="none" id="emb-text">{{if .EmbedSourcePages}}On{{else}}Off{{end}}</span></div></div>
+  <div class="field"><div><label class="flabel" for="embed_source_pages">Source pages</label><p class="hint">Show the full GitHub and Jira pages in the Pull request and Jira tabs instead of a summary. Some sites block embedding, and you may need to be signed in.</p></div>
+    <div class="check"><input type="checkbox" id="embed_source_pages"{{if .EmbedSourcePages}} checked{{end}}></div></div>
 </section>
 </form>
 {{end}}
@@ -132,12 +132,12 @@
 {{define "repo"}}{{$plans := .PlansDir}}{{$path := .Path}}<div class="repo-row repo">
   <label class="repo-name">GitHub repo<input class="in mono" data-field="name" placeholder="e.g. owner/repo" value="{{.Name}}" title="{{.Name}}"></label>
   <label class="repo-path">Local checkout<input class="in mono" data-field="path" placeholder="optional, e.g. repo or ~/src/repo" value="{{$path}}" title="{{$path}}"></label>
-  <button class="btn icon remove" type="button" title="Remove {{or .Name "this repo"}}" aria-label="Remove {{or .Name "this repo"}}"><span class="trash"></span><span class="undo"></span></button>
+  <button class="btn icon remove" type="button" data-tip="Remove {{or .Name "this repo"}}" aria-label="Remove {{or .Name "this repo"}}"><span class="trash"></span><span class="undo"></span></button>
   <label class="repo-plans">Plans folder<input class="in mono" data-field="plans_dir" placeholder="plans" value="{{$plans}}" title="{{$plans}}"></label>
   <label class="repo-base">Base branch<input class="in mono" data-field="base_branch" placeholder="origin/HEAD" value="{{.BaseBranch}}" title="{{.BaseBranch}}"></label>
 </div>{{end}}
 
 {{define "org"}}<div class="repo-row repo org">
   <label class="repo-name">Organization or user<input class="in mono" data-field="name" placeholder="e.g. mattermost" value="{{.}}" title="{{.}}"></label>
-  <button class="btn icon remove" type="button" title="Remove {{or . "this organization"}}" aria-label="Remove {{or . "this organization"}}"><span class="trash"></span><span class="undo"></span></button>
+  <button class="btn icon remove" type="button" data-tip="Remove {{or . "this organization"}}" aria-label="Remove {{or . "this organization"}}"><span class="trash"></span><span class="undo"></span></button>
 </div>{{end}}

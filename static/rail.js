@@ -16,10 +16,10 @@ const ICONS = {
   term: svg('<path d="m4 17 6-6-6-6M12 19h8"/>'),
   back: svg('<path d="m15 18-6-6 6-6"/>'),
   close: svg('<path d="M6 6l12 12M18 6 6 18"/>', 16),
-  ok: svg('<path d="m5 12.5 4.5 4.5L19 7"/>', 16, 'style="color:var(--ok)"'),
-  x: svg('<path d="M6 6l12 12M18 6 6 18"/>', 16, 'style="color:var(--err)"'),
-  run: svg('<path d="M12 3a9 9 0 1 0 9 9"/>', 16, 'style="color:var(--warn)"'),
-  skip: svg('<circle cx="12" cy="12" r="8"/><path d="M8 12h8"/>', 16, 'style="color:var(--text-2)"'),
+  ok: svg('<path d="m5 12.5 4.5 4.5L19 7"/>', 16, 'class="text-ok"'),
+  x: svg('<path d="M6 6l12 12M18 6 6 18"/>', 16, 'class="text-err"'),
+  run: svg('<path d="M12 3a9 9 0 1 0 9 9"/>', 16, 'class="text-warn"'),
+  skip: svg('<circle cx="12" cy="12" r="8"/><path d="M8 12h8"/>', 16, 'class="text-muted"'),
   spin: svg('<path d="M21 12a9 9 0 1 1-6.219-8.56"/>'),
   refresh: svg('<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>', 16),
   play: svg('<polygon points="6 3 20 12 6 21 6 3"/>'),
@@ -75,9 +75,9 @@ function renderRail(nav, { groups, highlighted, active, settings }) {
     ${groups.map(g => entry(g.id, g.name, g.count, g.tone === "needs")).join("")}
     ${highlighted ? entry("highlighted", "Highlighted", highlighted) : ""}
     <div class="grow"></div><div class="sep"></div>
-    <a class="nav get-extension" href="/extension" aria-label="Get the tab groups extension" title="Get the tab groups extension">${RAIL_ICONS.puzzle}<span class="lbl">Tab groups extension</span><span class="tip">Tab groups extension</span></a>
+    <a class="nav get-extension" href="/extension" aria-label="Get the tab groups extension">${RAIL_ICONS.puzzle}<span class="lbl">Tab groups extension</span><span class="tip">Tab groups extension</span></a>
     ${settings ? `<a class="nav" href="/settings" ${active === "settings" ? 'aria-current="page"' : ""} aria-label="Settings">${RAIL_ICONS.settings}<span class="lbl">Settings</span><span class="tip">Settings</span></a>` : ""}
-    <button type="button" class="nav theme" title="Theme" aria-label="Change theme">${THEME_ICON}<span class="lbl" data-theme-label></span><span class="tip" data-theme-label></span></button>`;
+    <button type="button" class="nav theme" aria-label="Change theme">${THEME_ICON}<span class="lbl" data-theme-label></span><span class="tip" data-theme-label></span></button>`;
   nav.querySelector("#railToggle").onclick = () => {
     const next = !(document.documentElement.dataset.rail === "wide");
     if (next) document.documentElement.dataset.rail = "wide";

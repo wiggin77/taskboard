@@ -133,7 +133,7 @@ function epicBadges(it) {
 const sessionBadge = it => it.session ? `<span class="chip ok" title="A session is running">${ICONS.term}Session</span>` : "";
 const metaChips = it => [repoLabel(it), prBadge(it), jiraBadge(it), epicBadges(it), sessionBadge(it)].join("");
 const markBtn = it => S.canAct
-  ? `<button type="button" class="mark" data-highlight="${esc(it.id)}" aria-pressed="${hl.has(it.id)}" title="${hl.has(it.id) ? "Remove highlight" : "Highlight"}" aria-label="${hl.has(it.id) ? "Remove highlight" : "Highlight"}">${ICONS.bookmark}</button>`
+  ? `<button type="button" class="mark" data-highlight="${esc(it.id)}" aria-pressed="${hl.has(it.id)}" data-tip="${hl.has(it.id) ? "Remove highlight" : "Highlight"}" aria-label="${hl.has(it.id) ? "Remove highlight" : "Highlight"}">${ICONS.bookmark}</button>`
   : "";
 const card = (title, body) => `<div class="card"><h3>${title}</h3><div class="body">${body}</div></div>`;
 const kv = rows => `<dl class="kv">${rows.filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
@@ -240,7 +240,7 @@ function drawBoard() {
   const left = b.scrollLeft;
   b.innerHTML = secs.length
     ? secs.map(s => `<section class="col" data-g="${esc(s.g.id)}" aria-label="${esc(s.g.name)}"><header class="col-h"><span class="cdot" style="--c:${COL_COLOR[s.g.id] ?? "var(--text-2)"}"></span><h2>${esc(s.g.name)}</h2><span class="chip">${s.items.length}</span></header><div class="col-b">${s.items.map(kcard).join("")}</div></section>`).join("")
-    : `<div class="empty" style="flex:1">${emptyHTML().replace(/<\/?li[^>]*>/g, "")}</div>`;
+    : `<div class="empty grow-1">${emptyHTML().replace(/<\/?li[^>]*>/g, "")}</div>`;
   b.scrollLeft = left;
 }
 function focusColumn() {
@@ -278,14 +278,23 @@ function termButtons(c, page, tab, native) {
   const path = c.path ? ` data-path="${esc(c.path)}"` : "";
   const main = `<button type="button" class="btn primary" data-term-go data-mode="${mode}" data-tid="${esc(c.id)}"${path}${c.session ? " data-session" : ""}>${termModeIcon[mode]()}${esc(labels[mode])}</button>`;
   if (modes.length < 2) return main;
-  const items = modes.map(m => `<button type="button" role="menuitemradio" aria-checked="${m === mode}" data-term-pick data-mode="${m}">${termModeIcon[m]()}${esc(labels[m])}</button>`).join("");
-  return `<div class="split">${main}<button type="button" class="btn primary caret" data-term-menu aria-haspopup="menu" aria-expanded="false" aria-label="More terminal options" title="More terminal options">${ICONS.chevron}</button><div class="menu" role="menu" hidden>${items}</div></div>`;
+  const items = modes.map(m => `<button type="button" role="menuitemradio" tabindex="-1" aria-checked="${m === mode}" data-term-pick data-mode="${m}">${termModeIcon[m]()}${esc(labels[m])}</button>`).join("");
+  return `<div class="split">${main}<button type="button" class="btn primary caret" data-term-menu aria-haspopup="menu" aria-expanded="false" aria-label="More terminal options" data-tip="More terminal options">${ICONS.chevron}</button><div class="menu" role="menu" aria-label="Terminal options">${items}</div></div>`;
 }
-function closeTermMenus() {
-  for (const m of $$(".split .menu")) {
-    m.hidden = true;
-    m.parentElement.querySelector("[data-term-menu]")?.setAttribute("aria-expanded", "false");
+function closeTermMenus(restoreFocus) {
+  for (const m of $$(".split .menu.open")) {
+    m.classList.remove("open");
+    const caret = m.parentElement.querySelector("[data-term-menu]");
+    caret?.setAttribute("aria-expanded", "false");
+    if (restoreFocus && m.contains(document.activeElement)) caret?.focus();
   }
+}
+function openTermMenu(caret) {
+  const menu = caret.parentElement.querySelector(".menu");
+  closeTermMenus();
+  menu.classList.add("open");
+  caret.setAttribute("aria-expanded", "true");
+  (menu.querySelector('[aria-checked="true"]') || menu.querySelector("button"))?.focus();
 }
 function runTerm(go, mode) {
   const id = go.dataset.tid, session = "session" in go.dataset;
@@ -311,8 +320,8 @@ function actionsHTML(it) {
   const gh = ghURL(it), ji = jiraURL(it);
   b.push(gh ? ext(gh, `${ICONS.github}Open in GitHub`, "btn") : `<button type="button" class="btn" disabled>${ICONS.github}Open in GitHub</button>`);
   if (ji) b.push(ext(ji, `${ICONS.jira}Open in Jira`, "btn"));
-  b.push(`<button type="button" class="btn icon" data-copy aria-label="Copy link" title="Copy link">${ICONS.link}</button>`);
-  if (S.canAct) b.push(`<button type="button" class="btn icon" data-highlight="${esc(it.id)}" aria-pressed="${hl.has(it.id)}" aria-label="${hl.has(it.id) ? "Remove highlight" : "Highlight"}" title="${hl.has(it.id) ? "Remove highlight" : "Highlight"}">${ICONS.bookmark}</button>`);
+  b.push(`<button type="button" class="btn icon" data-copy aria-label="Copy link" data-tip="Copy link">${ICONS.link}</button>`);
+  if (S.canAct) b.push(`<button type="button" class="btn icon" data-highlight="${esc(it.id)}" aria-pressed="${hl.has(it.id)}" aria-label="${hl.has(it.id) ? "Remove highlight" : "Highlight"}" data-tip="${hl.has(it.id) ? "Remove highlight" : "Highlight"}">${ICONS.bookmark}</button>`);
   return b.join("");
 }
 /* The Terminal tab exists only while the item has a session, or a start from this page is under way. */
@@ -322,19 +331,19 @@ function tabsFor(it) {
     ["summary", "", "Summary", ""],
     ["pr", ICONS.github, "Pull request", it.pr ? `<span class="chip">#${it.pr.number}</span>` : ""],
     ["jira", ICONS.jira, "Jira", it.jira ? `<span class="chip">${esc(it.jira.key)}</span>` : ""],
-    ["term", ICONS.term, "Terminal", it.session ? '<span class="dot" style="color:var(--ok)" title="A session is running"></span>' : ""],
+    ["term", ICONS.term, "Terminal", it.session ? '<span class="dot text-ok" title="A session is running"></span>' : ""],
   ];
   return termShown(it) ? tabs : tabs.slice(0, -1);
 }
 function headHTML(it) {
   return `<div class="d-head">
-    <button type="button" class="btn icon d-close" data-close aria-label="Close" title="Close">${ICONS.close}</button>
+    <button type="button" class="btn icon d-close" data-close aria-label="Close" data-tip="Close">${ICONS.close}</button>
     <div class="d-top">
       <div class="d-key"><button type="button" class="btn back" data-back>${ICONS.back}Back</button>${repoLabel(it)}${stageChip(it)}${it.stage === "CI failing" ? "" : ciChip(it)}${jiraBadge(it)}</div>
       <h2>${keyBox(it)}${esc(it.title)}</h2>
     </div>
     <div class="d-actions">${actionsHTML(it)}</div>
-    <div class="tabs" role="tablist">${tabsFor(it).map(([k, ic, l, c]) => `<button type="button" class="tab" role="tab" data-t="${k}" aria-selected="${view.tab === k}">${ic}${l}${c}</button>`).join("")}</div>
+    <div class="tabs" role="tablist">${tabsFor(it).map(([k, ic, l, c]) => `<button type="button" class="tab" role="tab" id="tab-${k}" aria-controls="pane-${k}" data-t="${k}" aria-selected="${view.tab === k}" tabindex="${view.tab === k ? 0 : -1}">${ic}${l}${c}</button>`).join("")}</div>
   </div>`;
 }
 
@@ -371,7 +380,7 @@ function paneSummary(it) {
     it.pr?.branch && ["Branch", `<span class="mono">${esc(it.pr.branch)}</span>`],
     it.jira && ["Jira", `${jiraBadge(it)}${it.jira.status ? ` <span class="none">${esc(it.jira.status)}</span>` : ""}${it.jira.missing ? ' <span class="none">not found</span>' : ""}`],
     it.parent && ["Epic", byId.has(it.parent.key)
-      ? `<button type="button" class="link" data-goto="${esc(it.parent.key)}" style="border:0;background:none;padding:0;color:var(--primary);font-weight:600">${esc(it.parent.key)}</button> ${esc(it.parent.summary)}`
+      ? `<button type="button" class="link" data-goto="${esc(it.parent.key)}">${esc(it.parent.key)}</button> ${esc(it.parent.summary)}`
       : `${ext(it.parent.url, `<span class="mono">${esc(it.parent.key)}</span>`, "", it.parent.key)} ${esc(it.parent.summary)}`],
     it.author && ["Author", esc(it.author)],
     it.meta && !it.author && ["Note", esc(it.meta)],
@@ -386,7 +395,7 @@ function paneSummary(it) {
 function frameHTML(it, kind) {
   const u = srcURL(it, kind), name = kind === "pr" ? "GitHub" : "Jira", ic = kind === "pr" ? ICONS.github : ICONS.jira;
   return `<div class="frame-bar">${ic}<span class="mono frame-url">${esc(u)}</span>
-    <a class="btn icon" href="${esc(u)}" target="_blank" rel="noopener noreferrer" aria-label="Open in new tab" title="Open in new tab">${ICONS.link}</a>
+    <a class="btn icon" href="${esc(u)}" target="_blank" rel="noopener noreferrer" aria-label="Open in new tab" data-tip="Open in new tab">${ICONS.link}</a>
     <button type="button" class="btn" data-embed-summary>Show summary</button></div>
     <div class="frame-note">${name} may refuse to load inside this view. If it stays blank, use Open in new tab.</div>
     <iframe src="${esc(u)}" title="${name} page for ${esc(it.title)}" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
@@ -411,7 +420,7 @@ function panePR(it) {
   let changes = null;
   if (d) {
     const tot = d.additions + d.deletions, a = tot ? Math.round(d.additions / tot * 5) : 0;
-    changes = ["Changes", `${d.files} file${d.files === 1 ? "" : "s"} <span class="mono" style="color:var(--ok)">+${d.additions}</span> <span class="mono" style="color:var(--err)">−${d.deletions}</span><span class="diffstat">${Array.from({ length: 5 }, (_, i) => `<i class="${i < a ? "" : "d"}"></i>`).join("")}</span>`];
+    changes = ["Changes", `${d.files} file${d.files === 1 ? "" : "s"} <span class="mono text-ok">+${d.additions}</span> <span class="mono text-err">−${d.deletions}</span><span class="diffstat">${Array.from({ length: 5 }, (_, i) => `<i class="${i < a ? "" : "d"}"></i>`).join("")}</span>`];
   }
   const status = note(dw, "pr", "pull request details");
   const checks = d?.checks?.length
@@ -428,7 +437,7 @@ function panePR(it) {
       ["Branch", d?.branch || p.branch ? `<span class="mono">${esc(d?.branch || p.branch)}</span>` : ""],
       d?.base && ["Base", `<span class="mono">${esc(d.base)}</span>`],
       changes,
-    ]) + (d ? "" : (status ? `<p style="margin-top:12px">${status.replace(/^<p[^>]*>|<\/p>$/g, "")}</p>` : "")))
+    ]) + (d ? "" : (status ? `<p class="mt-m">${status.replace(/^<p[^>]*>|<\/p>$/g, "")}</p>` : "")))
     + card("Checks", checks) + card("Reviewers", reviewers);
 }
 
@@ -448,7 +457,7 @@ function paneJira(it) {
     d?.reporter && ["Reporter", person(d.reporter)],
     d?.labels?.length && ["Labels", d.labels.map(l => `<span class="chip">${esc(l)}</span>`).join("")],
     d?.updated && ["Updated", timeHTML(d.updated)],
-  ]) + (d ? "" : (status ? `<p style="margin-top:12px">${status.replace(/^<p[^>]*>|<\/p>$/g, "")}</p>` : ""))));
+  ]) + (d ? "" : (status ? `<p class="mt-m">${status.replace(/^<p[^>]*>|<\/p>$/g, "")}</p>` : ""))));
   if (d) {
     out.push(card("Description", d.description ? `<div class="text">${esc(d.description)}</div>` : '<span class="none">No description.</span>'));
     const done = d.subtasks?.filter(s => s.done).length ?? 0;
@@ -457,7 +466,7 @@ function paneJira(it) {
     out.push(card(`Comments ${d.commentsAll ? `<span class="chip">${d.commentsAll}</span>` : ""}`,
       d.comments?.length
         ? (d.commentsAll > d.comments.length ? `<p class="none">Showing the latest ${d.comments.length} of ${d.commentsAll}.</p>` : "")
-          + d.comments.map(c => `<div class="comment"><span class="avatar">${esc(initials(c.author))}</span><div><span class="who">${esc(c.author || "Unknown")}</span><span class="t">${c.created ? timeHTML(c.created) : ""}</span><div class="text" style="margin-top:4px">${esc(c.body)}</div></div></div>`).join("")
+          + d.comments.map(c => `<div class="comment"><span class="avatar">${esc(initials(c.author))}</span><div><span class="who">${esc(c.author || "Unknown")}</span><span class="t">${c.created ? timeHTML(c.created) : ""}</span><div class="text mt-xxxs">${esc(c.body)}</div></div></div>`).join("")
         : '<span class="none">No comments yet.</span>'));
   }
   return out.join("");
@@ -482,7 +491,7 @@ function syncTerm(it) {
   pane.dataset.key = want.key ?? "";
   if (want.mode === "frame") {
     pane.innerHTML = `<div class="term-bar">${ICONS.term}<span class="grow mono">${esc(want.key)}</span>
-      <a class="btn icon" href="/term/${encodeURIComponent(want.key)}" target="term-${esc(want.key)}" data-tab data-group="${esc(linkGroup)}" title="Open in its own tab" aria-label="Open in its own tab">${ICONS.external}</a></div>
+      <a class="btn icon" href="/term/${encodeURIComponent(want.key)}" target="term-${esc(want.key)}" data-tab data-group="${esc(linkGroup)}" data-tip="Open in its own tab" aria-label="Open in its own tab">${ICONS.external}</a></div>
       <iframe src="${esc(want.src)}" title="Terminal for ${esc(it.title)}"></iframe>`;
   } else if (want.mode === "start") {
     pane.innerHTML = `<div class="term-empty">${card("No session yet", `<p class="none">A session opens a worktree and a tmux window for this item, and starts the agent in it.</p><p><button type="button" class="btn primary" data-start-web>${ICONS.play}${esc(want.text)}</button></p>`)}</div>`;
@@ -516,7 +525,11 @@ function showTab() {
     }
   }
   rememberTab();
-  $$(".tab").forEach(b => b.setAttribute("aria-selected", b.dataset.t === view.tab));
+  $$(".tab").forEach(b => {
+    const on = b.dataset.t === view.tab;
+    b.setAttribute("aria-selected", on);
+    b.tabIndex = on ? 0 : -1;
+  });
   $$(".pane").forEach(p => p.classList.toggle("on", p.dataset.p === view.tab));
   if (view.tab === "term") {
     termOpened = true;
@@ -535,14 +548,16 @@ function drawDetail() {
     return;
   }
   linkGroup = it.controls.group || it.key || "";
+  const focused = d.contains(document.activeElement) ? document.activeElement.id : "";
   if (drawn !== it.id) {
-    d.innerHTML = `${headHTML(it)}<div class="panes"><div class="pane" data-p="summary"></div><div class="pane" data-p="pr"></div><div class="pane" data-p="jira"></div><div class="pane term-pane" data-p="term"></div></div>`;
+    d.innerHTML = `${headHTML(it)}<div class="panes">${["summary", "pr", "jira", "term"].map(k => `<div class="pane${k === "term" ? " term-pane" : ""}" data-p="${k}" id="pane-${k}" role="tabpanel" aria-labelledby="tab-${k}"></div>`).join("")}</div>`;
     drawn = it.id;
   } else {
     $(".d-head", d).outerHTML = headHTML(it);
   }
   fillPanes(it);
   showTab();
+  if (focused) document.getElementById(focused)?.focus();
 }
 
 function loadDetail(id, force) {
@@ -821,7 +836,7 @@ function setLayout(l) {
   $(`#layoutSeg${l === "board" ? "2" : ""} [data-lay="${l}"]`)?.focus();
 }
 function drawLayoutSeg() {
-  const h = `<button type="button" data-lay="list" aria-pressed="${layout === "list"}" aria-label="List view" title="List view">${ICONS.listV}</button><button type="button" data-lay="board" aria-pressed="${layout === "board"}" aria-label="Board view" title="Board view">${ICONS.boardV}</button>`;
+  const h = `<button type="button" data-lay="list" aria-pressed="${layout === "list"}" aria-label="List view" data-tip="List view">${ICONS.listV}</button><button type="button" data-lay="board" aria-pressed="${layout === "board"}" aria-label="Board view" data-tip="Board view">${ICONS.boardV}</button>`;
   $("#layoutSeg").innerHTML = h;
   $("#layoutSeg2").innerHTML = h;
 }
@@ -865,10 +880,8 @@ document.addEventListener("click", e => {
   }
   const caret = t.closest("[data-term-menu]");
   if (caret) {
-    const menu = caret.parentElement.querySelector(".menu"), open = menu.hidden;
-    closeTermMenus();
-    menu.hidden = !open;
-    caret.setAttribute("aria-expanded", String(open));
+    if (caret.getAttribute("aria-expanded") === "true") closeTermMenus(true);
+    else openTermMenu(caret);
     return;
   }
   const pick = t.closest("[data-term-pick]");
@@ -876,7 +889,7 @@ document.addEventListener("click", e => {
     const go = pick.closest(".split").querySelector("[data-term-go]");
     termMode = pick.dataset.mode;
     try { localStorage.setItem("taskboard.termMode", termMode); } catch {}
-    closeTermMenus();
+    closeTermMenus(true);
     return runTerm(go, termMode);
   }
   const main = t.closest("[data-term-go]");
@@ -915,8 +928,29 @@ function setEmbed(summary) {
   const it = byId.get(view.selected);
   if (it) drawDetail();
 }
+function moveFocus(items, from, key) {
+  const i = items.indexOf(from);
+  const next = key === "Home" ? 0 : key === "End" ? items.length - 1
+    : (i + (key === "ArrowDown" || key === "ArrowRight" ? 1 : -1) + items.length) % items.length;
+  items[next]?.focus();
+  return items[next];
+}
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape") closeTermMenus();
+  if (e.key === "Escape") closeTermMenus(true);
+  const menuKeys = ["ArrowDown", "ArrowUp", "Home", "End"];
+  if (menuKeys.includes(e.key) && e.target.matches(".split .menu button")) {
+    e.preventDefault();
+    moveFocus($$("button", e.target.parentElement), e.target, e.key);
+  }
+  if (e.key === "ArrowDown" && e.target.matches("[data-term-menu]")) {
+    e.preventDefault();
+    openTermMenu(e.target);
+  }
+  if (e.key === "Tab" && e.target.matches(".split .menu button")) closeTermMenus();
+  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key) && e.target.matches(".tab")) {
+    e.preventDefault();
+    moveFocus($$(".tab", e.target.parentElement), e.target, e.key)?.click();
+  }
   if (e.key === "Escape" && layout === "board" && $("#detail").classList.contains("open") && !dialog.open) return closeDrawer();
   if ((e.key === "Enter" || e.key === " ") && e.target.matches(".item, .kcard")) {
     e.preventDefault();
