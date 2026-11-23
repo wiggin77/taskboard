@@ -100,6 +100,131 @@ $("#theme-seg").addEventListener("click", e => {
 document.addEventListener("themechange", drawThemes);
 drawThemes();
 
+/* Remote access */
+async function post(url, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "X-Taskboard": "1", "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
+  return res.status === 204 ? null : res.json();
+}
+function report(el, ok, text) {
+  el.className = "msg " + (ok ? "ok" : "error");
+  el.textContent = text;
+}
+const certsForm = document.getElementById("certs-form");
+certsForm.addEventListener("submit", async e => {
+  e.preventDefault();
+  const out = document.getElementById("certs-status");
+  try {
+    const { names, expires } = await post("/certs", { hosts: certsForm.elements.hosts.value });
+    report(out, true, `Server certificate for ${names.join(", ")}, valid until ${new Date(expires).toLocaleDateString()}. Set the remote access address if needed, save and restart taskboard to use it.`);
+  } catch (err) {
+    report(out, false, err.message);
+  }
+});
+const deviceForm = document.getElementById("device-form");
+const pair = document.getElementById("pair");
+let pairing = null;
+function checkPassphrase() {
+  const { name, passphrase } = deviceForm.elements;
+  if (!passphrase) return;
+  const short = [...passphrase.value.trim()].length < passphrase.minLength;
+  passphrase.setAttribute("aria-invalid", name.value.trim() !== "" && short);
+}
+deviceForm.elements.name?.addEventListener("input", checkPassphrase);
+deviceForm.elements.passphrase?.addEventListener("input", checkPassphrase);
+deviceForm.addEventListener("submit", async e => {
+  e.preventDefault();
+  const out = document.getElementById("device-status");
+  out.textContent = "";
+  try {
+    const name = deviceForm.elements.name.value.trim();
+    const res = await post("/devices", { name, passphrase: deviceForm.elements.passphrase.value });
+    showPairing(name, res);
+  } catch (err) {
+    report(out, false, err.message);
+  }
+});
+function showPairing(name, res) {
+  pairing = { ...res, state: "waiting" };
+  document.getElementById("pair-title").textContent = "Add " + name;
+  document.getElementById("pair-serial").textContent = "Certificate serial " + res.serial;
+  const hosts = document.getElementById("pair-hosts");
+  const select = hosts.querySelector("select");
+  select.replaceChildren(...res.links.map((l, i) => new Option(l.host, i)));
+  hosts.hidden = res.links.length < 2;
+  showLink(0);
+  setButtons();
+  pair.showModal();
+  pairing.timer = setInterval(pollPairing, 2000);
+  pollPairing();
+}
+function showLink(i) {
+  const link = pairing.links[i];
+  document.getElementById("pair-qr").src = link.qr;
+  document.getElementById("pair-url").textContent = link.url;
+}
+document.querySelector("#pair-hosts select").addEventListener("change", e => showLink(Number(e.target.value)));
+function setState(text, tone) {
+  const el = document.getElementById("pair-state");
+  el.className = tone || "";
+  el.textContent = text;
+}
+function setButtons() {
+  document.getElementById("pair-cancel").hidden = pairing.state !== "waiting";
+  document.getElementById("pair-revoke").hidden = pairing.state !== "opened";
+}
+async function pollPairing() {
+  if (!pairing || pairing.state === "revoked") return;
+  try {
+    const res = await (await fetch("/devices/" + pairing.code)).json();
+    if (!pairing || pairing.state === "revoked") return;
+    if (res.state === "waiting") {
+      const left = Math.max(0, Math.round((new Date(res.expires) - Date.now()) / 1000));
+      setState(`Code ${pairing.display}. Waiting for the device; it expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}.`);
+    } else if (res.state === "opened") {
+      pairing.state = "opened";
+      setState(`Opened from ${res.by} at ${new Date(res.at).toLocaleTimeString()}. If that wasn't your device, revoke its certificate.`, "ok");
+    } else if (pairing.state === "waiting") {
+      pairing.state = "expired";
+      setState("The code expired before a device opened it. Add the device again.", "needs");
+    } else {
+      clearInterval(pairing.timer);
+    }
+    setButtons();
+  } catch {}
+}
+function closePairing() {
+  if (!pairing) return;
+  clearInterval(pairing.timer);
+  pairing = null;
+  deviceForm.reset();
+  checkPassphrase();
+}
+pair.addEventListener("close", closePairing);
+document.getElementById("pair-close").addEventListener("click", () => pair.close());
+document.getElementById("pair-cancel").addEventListener("click", async () => {
+  try {
+    await post(`/devices/${pairing.code}/cancel`);
+    pair.close();
+  } catch (err) {
+    setState("Not cancelled: " + err.message, "needs");
+  }
+});
+document.getElementById("pair-revoke").addEventListener("click", async () => {
+  try {
+    const { revoked_certs } = await post("/certs/revoke", { serial: pairing.serial });
+    form.elements.revoked_certs.value = revoked_certs.join("\n");
+    pairing.state = "revoked";
+    setButtons();
+    setState("Revoked. That certificate is refused from now on.", "needs");
+  } catch (err) {
+    setState("Not revoked: " + err.message, "needs");
+  }
+});
 /* Saving */
 const val = name => form.elements[name].value.trim();
 const lines = name => val(name).split("\n").map(s => s.trim()).filter(Boolean);
@@ -135,7 +260,7 @@ function buildConfig() {
     }).filter(r => r.name || r.path),
   };
 }
-form.addEventListener("input", markDirty);
+form.addEventListener("input", e => { if (e.target.form === form) markDirty(); });
 form.addEventListener("submit", async e => {
   e.preventDefault();
   if (!form.reportValidity()) {

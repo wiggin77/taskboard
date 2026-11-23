@@ -92,13 +92,39 @@
     <div><input class="in mono" id="listen" name="listen" required placeholder="e.g. 127.0.0.1:8484" value="{{$.Listen}}"></div></div>
   <div class="field"><div><label class="flabel" for="allowed_hosts">Extra hostnames</label><p class="hint">One per line, e.g. a Tailscale MagicDNS name. IP addresses and localhost always work; other hostnames are refused to block DNS rebinding.</p></div>
     <div><textarea class="in mono" id="allowed_hosts" name="allowed_hosts" rows="2" spellcheck="false" placeholder="e.g. devbox.tailnet.ts.net">{{join .AllowedHosts "\n"}}</textarea></div></div>
-  <div class="field"><div><label class="flabel" for="tls_listen">Remote access address</label><p class="hint">host:port for HTTPS that requires a client certificate, so other machines can use the board, sessions and browser terminal without SSH, e.g. 0.0.0.0:8443 or a Tailscale address. Create the certificates first with taskboard certs init. Leave empty for none. Takes effect after a restart{{with $.TLSListen}}; running on {{.}}{{end}}.</p></div>
+  <div class="field"><div><label class="flabel" for="tls_listen">Remote access address</label><p class="hint">host:port for HTTPS that requires a client certificate, so other machines can use the board, sessions and browser terminal without SSH, e.g. 0.0.0.0:8443 or a Tailscale address. Create the certificates under Remote access first. Leave empty for none. Takes effect after a restart{{with $.TLSListen}}; running on {{.}}{{end}}.</p></div>
     <div><input class="in mono" id="tls_listen" name="tls_listen" placeholder="e.g. 0.0.0.0:8443" value="{{$.TLSListen}}"></div></div>
   <div class="field"><div><label class="flabel" for="tls_dir">Certificate folder</label><p class="hint">Relative to the config file's folder, or a full path. Default is 'certs'. Takes effect after a restart.</p></div>
     <div><input class="in mono" id="tls_dir" name="tls_dir" placeholder="certs" value="{{.TLSDir}}"></div></div>
-  <div class="field"><div><label class="flabel" for="revoked_certs">Revoked certificates</label><p class="hint">Serials from taskboard certs client, one per line. Refused right away.</p></div>
+  <div class="field"><div><label class="flabel" for="revoked_certs">Revoked certificates</label><p class="hint">Client certificate serials, one per line, as shown by Add device or taskboard certs client. Refused right away.</p></div>
     <div><textarea class="in mono" id="revoked_certs" name="revoked_certs" rows="2" spellcheck="false" placeholder="e.g. 1f3a…">{{join .RevokedCerts "\n"}}</textarea></div></div>
 </section>
+
+{{with $.Remote}}
+<section class="s-sec" data-sec="remote" data-title="Remote access" data-icon="server">
+  <h2>Remote access</h2>
+  <p class="desc">Other computers and phones can use the board over HTTPS with a client certificate from taskboard. Certificates are kept in {{.Dir}}.</p>
+  {{with .Error}}<p class="msg error">{{.}}</p>{{end}}
+  <div class="field"><div><label class="flabel" for="hosts">Names and addresses</label><p class="hint">Comma separated host names and IP addresses other devices use to reach this machine, e.g. a Tailscale name.
+    {{- if .Server}} The server certificate covers these until {{.Server.Expires.Format "Jan 2, 2006"}}. Re-issue it when the machine gets a new name, then restart taskboard.
+    {{- else}} Creates a certificate authority and a server certificate. Then set the remote access address in Server, save and restart taskboard.{{end}}</p></div>
+    <div><input class="in mono" form="certs-form" id="hosts" name="hosts" required value="{{.Hosts}}">
+      <div class="inline"><button class="btn" form="certs-form" type="submit">{{if .CA}}Re-issue server certificate{{else}}Create certificates{{end}}</button><p class="msg" id="certs-status" role="status"></p></div></div></div>
+  {{if .Server}}
+  <h3>Add a device</h3>
+  {{if .Running}}
+  <p class="desc">Shows a QR code to scan on the new device, or a link to type there. The device installs its certificate and asks for the passphrase.</p>
+  <div class="field"><div><label class="flabel" for="device_name">Device name</label></div>
+    <div><input class="in" form="device-form" id="device_name" name="name" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._ \-]*" placeholder="e.g. iphone" autocomplete="off"></div></div>
+  <div class="field"><div><label class="flabel" for="device_passphrase">Passphrase</label><p class="hint">At least {{.MinPassphrase}} characters, e.g. a few words. You type it once on the device. It isn't saved.</p></div>
+    <div><input class="in" form="device-form" id="device_passphrase" name="passphrase" required minlength="{{.MinPassphrase}}" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="inline"><button class="btn" form="device-form" type="submit">Add device</button><p class="msg" id="device-status" role="status"></p></div></div></div>
+  {{else}}
+  <p class="desc">Set the remote access address in Server, save and restart taskboard to add devices.</p>
+  {{end}}
+  {{end}}
+</section>
+{{end}}
 
 <section class="s-sec" data-sec="appearance" data-title="Appearance" data-icon="theme">
   <h2>Appearance</h2>
@@ -110,6 +136,27 @@
 </section>
 </form>
 {{end}}
+<form id="certs-form"></form>
+<form id="device-form"></form>
+<dialog id="pair" aria-labelledby="pair-title">
+  <h3 id="pair-title"></h3>
+  <div class="pair">
+    <img id="pair-qr" alt="QR code of the pairing link" width="220" height="220">
+    <div>
+      <p>Scan this with the device's camera, or open this on it:</p>
+      <p><code id="pair-url"></code></p>
+      <label id="pair-hosts" hidden>Address<select></select></label>
+      <p>Accept the certificate warning, which appears only this once, then install the certificate with the passphrase.</p>
+      <p id="pair-state" role="status"></p>
+    </div>
+  </div>
+  <p class="hint" id="pair-serial"></p>
+  <div class="dialog-actions">
+    <button type="button" class="btn" id="pair-cancel">Cancel code</button>
+    <button type="button" class="btn" id="pair-revoke" hidden>Revoke</button>
+    <button type="button" class="btn primary" id="pair-close">Done</button>
+  </div>
+</dialog>
       </div>
     </div>
     <div class="s-foot">
