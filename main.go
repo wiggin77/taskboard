@@ -19,6 +19,8 @@ import (
 // Set by the release build.
 var version = "dev"
 
+var verbose bool
+
 func main() {
 	if len(os.Args) > 1 {
 		run := map[string]func([]string) error{"certs": runCerts, "init": runInit}[os.Args[1]]
@@ -32,6 +34,7 @@ func main() {
 	}
 	configPath := flag.String("config", "taskboard.json", "path to the config file")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	flag.BoolVar(&verbose, "verbose", false, "log every GitHub request with its timing and size")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), `usage:
   taskboard [-config FILE]                           start the board

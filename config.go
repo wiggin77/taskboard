@@ -400,6 +400,25 @@ func (c *Config) assignedSearch() string {
 	return q
 }
 
+// searchScope limits a PR search to the owners in github.organizations and to any configured repo outside them, so
+// PRs that showsOther would drop anyway are never fetched. Repeated org: and repo: qualifiers match any of them.
+// An empty github.organizations means every repo.
+func (c *Config) searchScope() string {
+	if len(c.GitHub.Organizations) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, org := range c.GitHub.Organizations {
+		parts = append(parts, "org:"+org)
+	}
+	for _, r := range c.Repos {
+		if !c.showsOther(r.Name) {
+			parts = append(parts, "repo:"+r.Name)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
 func (c *Config) tmuxSession() string {
 	if c.TmuxSession == "" {
 		return defaultTmuxSession

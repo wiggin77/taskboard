@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -379,17 +382,28 @@ const (
 // GitHub search returns at most 1000 results per query.
 const searchMax = 1000
 
+// GitHub rejects a search query longer than this.
+const searchQueryMax = 256
+
 func prSearches(cfg *Config, now time.Time) []prSearch {
 	merged := " merged:>=" + now.AddDate(0, 0, -max(cfg.DoneDays, cfg.MergedPRDays)).Format("2006-01-02")
 	assigned := cfg.assignedSearch()
+	scope := cfg.searchScope()
+	// A scope that doesn't fit leaves the search unscoped; githubResult drops what the scope would have left out.
+	scoped := func(q string) string {
+		if scope == "" || len(q)+1+len(scope) > searchQueryMax {
+			return q
+		}
+		return q + " " + scope
+	}
 	return []prSearch{
-		searchMineOpen:       {"is:pr is:open author:@me", searchMax, prOpen},
-		searchAssignedOpen:   {"is:pr is:open " + assigned, searchMax, prOpen},
-		searchMineMerged:     {"is:pr is:merged author:@me" + merged, searchMax, prMerged},
-		searchAssignedMerged: {"is:pr is:merged " + assigned + merged, searchMax, prMerged},
-		searchRequested:      {"is:pr is:open review-requested:@me", 100, prLink},
+		searchMineOpen:       {scoped("is:pr is:open author:@me"), searchMax, prOpen},
+		searchAssignedOpen:   {scoped("is:pr is:open " + assigned), searchMax, prOpen},
+		searchMineMerged:     {scoped("is:pr is:merged author:@me" + merged), searchMax, prMerged},
+		searchAssignedMerged: {scoped("is:pr is:merged " + assigned + merged), searchMax, prMerged},
+		searchRequested:      {scoped("is:pr is:open review-requested:@me"), 100, prLink},
 		// GitHub drops a review request once you submit a review, so reviewed-by covers PRs you have already looked at.
-		searchReviewed: {"is:pr is:open reviewed-by:@me -author:@me", 100, prLink},
+		searchReviewed: {scoped("is:pr is:open reviewed-by:@me -author:@me"), 100, prLink},
 	}
 }
 
@@ -435,7 +449,13 @@ func ghGraphQL(ctx context.Context, query string, vars map[string]string) ([]byt
 	for k, v := range vars {
 		args = append(args, "-f", k+"="+v)
 	}
-	return runCmdOutput(ctx, "", "gh", args...)
+	start := time.Now()
+	out, err := runCmdOutput(ctx, "", "gh", args...)
+	if verbose {
+		head := string(out[:min(len(out), 120)])
+		log.Printf("gh graphql: %s, query %d bytes, vars %v, response %d bytes, err %v, head %q", time.Since(start).Round(time.Millisecond), len(query), vars, len(out), err, head)
+	}
+	return out, err
 }
 
 type graphQLResponse struct {
@@ -466,20 +486,25 @@ func (r graphQLResponse) errs() error {
 
 var graphQLRetryDelay = 2 * time.Second
 
-// postGraphQL keeps the data gh prints even when it exits non-zero because part of the query failed, and
-// retries once when nothing usable came back, since GitHub sometimes answers a large search with an HTML page.
+// graphQLAttempt makes one request. usable is false when nothing parseable came back. It keeps the data gh
+// prints even when it exits non-zero because part of the query failed.
+func graphQLAttempt(ctx context.Context, post graphQLFunc, query string, vars map[string]string) (resp graphQLResponse, usable bool, err error) {
+	out, err := post(ctx, query, vars)
+	jsonErr := json.Unmarshal(out, &resp)
+	if jsonErr == nil && resp.Data != nil {
+		return resp, true, cmp.Or(resp.errs(), err)
+	}
+	if err == nil {
+		err = cmp.Or(resp.errs(), jsonErr, errors.New("GitHub returned no data"))
+	}
+	return resp, false, err
+}
+
+// postGraphQL retries once when nothing usable came back, since GitHub sometimes answers a large request with an HTML page.
 func postGraphQL(ctx context.Context, post graphQLFunc, query string, vars map[string]string) (graphQLResponse, error) {
 	for attempt := 0; ; attempt++ {
-		out, err := post(ctx, query, vars)
-		var resp graphQLResponse
-		jsonErr := json.Unmarshal(out, &resp)
-		if jsonErr == nil && resp.Data != nil {
-			return resp, cmp.Or(resp.errs(), err)
-		}
-		if err == nil {
-			err = cmp.Or(resp.errs(), jsonErr, errors.New("GitHub returned no data"))
-		}
-		if attempt > 0 || isRateLimited(err) {
+		resp, usable, err := graphQLAttempt(ctx, post, query, vars)
+		if usable || attempt > 0 || isRateLimited(err) {
 			return resp, err
 		}
 		select {
@@ -503,67 +528,173 @@ type searchResult struct {
 	failed []bool
 }
 
-// A search that failed or didn't finish paging is marked failed, so its last good results can stand in.
-func runSearches(ctx context.Context, post graphQLFunc, searches []prSearch) (searchResult, error) {
-	res := searchResult{found: make([][]ghPRNode, len(searches)), failed: make([]bool, len(searches))}
-	var pending []pageRequest
-	for i, s := range searches {
-		pending = append(pending, pageRequest{search: i, first: min(100, s.limit)})
+// GitHub's gateway answers 502 when a request runs for about ten seconds, and the time a search takes grows with the
+// number of PRs and the fields asked of each. Each page is one request with one search, sized so it stays well under that.
+var defaultPageSize = [len(prFragments)]int{prOpen: 15, prMerged: 50, prLink: 50}
+
+const (
+	minPageSize       = 3
+	searchConcurrency = 3
+)
+
+// pageSizer remembers the page size each kind of search last worked with. A page that times out halves its size,
+// and every refresh without a timeout grows the sizes back toward the default.
+type pageSizer struct {
+	mu   sync.Mutex
+	size [len(prFragments)]int
+}
+
+func (p *pageSizer) get(kind prKind) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return cmp.Or(p.size[kind], defaultPageSize[kind])
+}
+
+func (p *pageSizer) shrink(kind prKind, to int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.size[kind] = max(minPageSize, min(to, cmp.Or(p.size[kind], defaultPageSize[kind])))
+}
+
+func (p *pageSizer) grow() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for kind, size := range p.size {
+		if size > 0 {
+			p.size[kind] = min(defaultPageSize[kind], size+max(1, size/4))
+		}
 	}
-	var errs []error
-	for len(pending) > 0 {
-		query, vars := searchQuery(searches, pending)
-		resp, err := postGraphQL(ctx, post, query, vars)
-		if err != nil {
-			errs = append(errs, err)
+}
+
+// isTimeout reports an error that a smaller request can avoid.
+func isTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{"http 502", "http 503", "http 504", "timeout", "timed out", "couldn't respond", "resource_limits", "something went wrong", "invalid character"} {
+		if strings.Contains(msg, s) {
+			return true
 		}
-		if raw, ok := resp.field("viewer"); ok {
-			var viewer struct {
-				Login string `json:"login"`
-			}
-			if json.Unmarshal(raw, &viewer) == nil {
-				res.login = viewer.Login
-			}
-		}
-		if raw, ok := resp.field("rateLimit"); ok {
-			json.Unmarshal(raw, &res.rate)
-		}
-		var next []pageRequest
-		for _, p := range pending {
-			i := p.search
-			var page struct {
-				PageInfo struct {
-					HasNextPage bool   `json:"hasNextPage"`
-					EndCursor   string `json:"endCursor"`
-				} `json:"pageInfo"`
-				Nodes []*ghPRNode `json:"nodes"`
-			}
-			raw, ok := resp.field(fmt.Sprintf("s%d", i))
-			if !ok {
-				res.failed[i] = true
-				continue
-			}
-			if err := json.Unmarshal(raw, &page); err != nil {
-				res.failed[i] = true
-				errs = append(errs, fmt.Errorf("search %q: %w", searches[i].query, err))
-				continue
-			}
-			// A PR the token may not see, such as one in an org enforcing SAML, comes back as null.
-			for _, n := range page.Nodes {
-				if n != nil {
-					res.found[i] = append(res.found[i], *n)
+	}
+	return false
+}
+
+// runSearches pages every search on its own, a few at a time. A search that failed or didn't finish paging is
+// marked failed, so its last good results can stand in. One failing search doesn't stop the others, except that
+// no new request starts once GitHub says a rate limit is reached. A nil sizes uses the default page sizes.
+func runSearches(ctx context.Context, post graphQLFunc, searches []prSearch, sizes *pageSizer) (searchResult, error) {
+	if sizes == nil {
+		sizes = &pageSizer{}
+	}
+	res := searchResult{found: make([][]ghPRNode, len(searches)), failed: make([]bool, len(searches))}
+	var (
+		mu      sync.Mutex
+		errs    []error
+		limited atomic.Bool
+		shrunk  atomic.Bool
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, searchConcurrency)
+	)
+	for i := range searches {
+		wg.Go(func() {
+			found, failed, err := runSearch(ctx, post, searches, i, sizes, sem, &limited, &shrunk, func(resp graphQLResponse) {
+				mu.Lock()
+				defer mu.Unlock()
+				if raw, ok := resp.field("viewer"); ok {
+					var viewer struct {
+						Login string `json:"login"`
+					}
+					if json.Unmarshal(raw, &viewer) == nil && viewer.Login != "" {
+						res.login = viewer.Login
+					}
 				}
+				if raw, ok := resp.field("rateLimit"); ok {
+					var rate ghRate
+					if json.Unmarshal(raw, &rate) == nil && (res.rate.Limit == 0 || rate.Remaining < res.rate.Remaining) {
+						res.rate = rate
+					}
+				}
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			res.found[i], res.failed[i] = found, failed
+			if err != nil {
+				errs = append(errs, err)
 			}
-			left := searches[i].limit - len(res.found[i])
-			// A page that adds nothing or doesn't move the cursor would otherwise repeat forever.
-			moved := len(page.Nodes) > 0 && page.PageInfo.EndCursor != "" && page.PageInfo.EndCursor != p.after
-			if page.PageInfo.HasNextPage && moved && left > 0 {
-				next = append(next, pageRequest{search: i, first: min(100, left), after: page.PageInfo.EndCursor})
-			}
-		}
-		pending = next
+		})
+	}
+	wg.Wait()
+	if !shrunk.Load() {
+		sizes.grow()
 	}
 	return res, errors.Join(errs...)
+}
+
+func runSearch(ctx context.Context, post graphQLFunc, searches []prSearch, i int, sizes *pageSizer, sem chan struct{}, limited, shrunk *atomic.Bool, seen func(graphQLResponse)) (found []ghPRNode, failed bool, err error) {
+	s := searches[i]
+	var errs []error
+	retried := false
+	after := ""
+	first := min(sizes.get(s.kind), s.limit)
+	for {
+		if limited.Load() || ctx.Err() != nil {
+			return found, true, errors.Join(errs...)
+		}
+		query, vars := searchQuery(searches, []pageRequest{{search: i, first: first, after: after}})
+		sem <- struct{}{}
+		resp, usable, reqErr := graphQLAttempt(ctx, post, query, vars)
+		<-sem
+		seen(resp)
+		raw, ok := resp.field(fmt.Sprintf("s%d", i))
+		if !ok {
+			switch {
+			case isTimeout(reqErr) && first > minPageSize:
+				first = max(minPageSize, first/2)
+				sizes.shrink(s.kind, first)
+				shrunk.Store(true)
+				continue
+			case !usable && !retried && !isRateLimited(reqErr):
+				retried = true
+				select {
+				case <-ctx.Done():
+				case <-time.After(graphQLRetryDelay):
+				}
+				continue
+			}
+			if isRateLimited(reqErr) {
+				limited.Store(true)
+			}
+			return found, true, errors.Join(append(errs, reqErr)...)
+		}
+		if reqErr != nil {
+			errs = append(errs, reqErr)
+		}
+		var page struct {
+			PageInfo struct {
+				HasNextPage bool   `json:"hasNextPage"`
+				EndCursor   string `json:"endCursor"`
+			} `json:"pageInfo"`
+			Nodes []*ghPRNode `json:"nodes"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return found, true, errors.Join(append(errs, fmt.Errorf("search %q: %w", s.query, err))...)
+		}
+		// A PR the token may not see, such as one in an org enforcing SAML, comes back as null.
+		for _, n := range page.Nodes {
+			if n != nil {
+				found = append(found, *n)
+			}
+		}
+		left := s.limit - len(found)
+		// A page that adds nothing or doesn't move the cursor would otherwise repeat forever.
+		moved := len(page.Nodes) > 0 && page.PageInfo.EndCursor != "" && page.PageInfo.EndCursor != after
+		if !page.PageInfo.HasNextPage || !moved || left <= 0 {
+			return found, false, errors.Join(errs...)
+		}
+		after, retried = page.PageInfo.EndCursor, false
+		first = min(first, left)
+	}
 }
 
 type ghData struct {
@@ -677,7 +808,7 @@ func (b *Board) fetchGitHub(ctx context.Context, cfg *Config, prev ghData) (data
 	if now.Before(b.ghPause.until) {
 		return prev, nil, b.ghPause.notice()
 	}
-	res, err := runSearches(ctx, ghGraphQL, prSearches(cfg, now))
+	res, err := runSearches(ctx, ghGraphQL, prSearches(cfg, now), &b.ghPages)
 	data = res.withFallback(prev, now)
 	if err != nil {
 		errs = append(errs, "GitHub: "+err.Error())

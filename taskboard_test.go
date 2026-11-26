@@ -327,52 +327,71 @@ func TestPauseAfter(t *testing.T) {
 	}
 }
 
+func noRetryDelay(t *testing.T) {
+	delay := graphQLRetryDelay
+	graphQLRetryDelay = 0
+	t.Cleanup(func() { graphQLRetryDelay = delay })
+}
+
+func searchPage(hasNext bool, cursor string, numbers ...int) string {
+	var nodes []string
+	for _, n := range numbers {
+		nodes = append(nodes, fmt.Sprintf(`{"number": %d}`, n))
+	}
+	return fmt.Sprintf(`{"pageInfo": {"hasNextPage": %v, "endCursor": %q}, "nodes": [%s]}`, hasNext, cursor, strings.Join(nodes, ","))
+}
+
 func TestRunSearches(t *testing.T) {
+	noRetryDelay(t)
 	searches := []prSearch{
 		{"is:pr is:open author:@me", 3, prOpen},
 		{"is:pr is:open review-requested:@me", 100, prLink},
 	}
-	page := func(hasNext bool, cursor string, numbers ...int) string {
-		var nodes []string
-		for _, n := range numbers {
-			nodes = append(nodes, fmt.Sprintf(`{"number": %d}`, n))
-		}
-		return fmt.Sprintf(`{"pageInfo": {"hasNextPage": %v, "endCursor": %q}, "nodes": [%s]}`, hasNext, cursor, strings.Join(nodes, ","))
-	}
+	var mu sync.Mutex
 	var queries []string
 	var varSets []map[string]string
+	failed := false
 	post := func(_ context.Context, query string, vars map[string]string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		queries, varSets = append(queries, query), append(varSets, vars)
-		switch len(queries) {
-		case 1:
-			return nil, fmt.Errorf("HTTP 502")
-		case 2:
-			return []byte(`{"data": {"viewer": {"login": "wiggin77"}, "s0": ` + page(true, "c1", 1, 2) + `, "s1": ` + page(false, "", 3) + `}}`), nil
-		default:
-			return []byte(`{"data": {"viewer": {"login": "wiggin77"}, "s0": ` + page(true, "c2", 4) + `}}`), nil
+		switch {
+		case strings.Contains(query, "s1:"):
+			return []byte(`{"data": {"viewer": {"login": "wiggin77"}, "s1": ` + searchPage(false, "", 3) + `}}`), nil
+		case !failed:
+			failed = true
+			return []byte("<html>502 Bad Gateway</html>"), fmt.Errorf("gh: HTTP 502")
+		case vars["a0"] == "":
+			return []byte(`{"data": {"viewer": {"login": "wiggin77"}, "s0": ` + searchPage(true, "c1", 1, 2) + `}}`), nil
 		}
+		return []byte(`{"data": {"viewer": {"login": "wiggin77"}, "s0": ` + searchPage(true, "c2", 4) + `}}`), nil
 	}
-	delay := graphQLRetryDelay
-	graphQLRetryDelay = 0
-	t.Cleanup(func() { graphQLRetryDelay = delay })
-	res, err := runSearches(context.Background(), post, searches)
+	res, err := runSearches(context.Background(), post, searches, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.login != "wiggin77" || len(res.found[0]) != 3 || len(res.found[1]) != 1 || slices.Contains(res.failed, true) {
 		t.Fatalf("login %q, found %d and %d PRs, failed %v, want wiggin77, 3 and 1, none failed", res.login, len(res.found[0]), len(res.found[1]), res.failed)
 	}
-	if len(queries) != 3 {
-		t.Fatalf("%d requests, want 3: a retry, then a second page only for the search that has one, then stop at the limit", len(queries))
+	if len(queries) != 4 {
+		t.Fatalf("%d requests, want 4: search 1, search 0 with a retry, then search 0's second page, then stop at the limit", len(queries))
 	}
-	if !strings.Contains(queries[1], "...openPR") || !strings.Contains(queries[1], "fragment linkPR") || !strings.Contains(queries[1], "first: 100") {
-		t.Errorf("first page query lacks a search or fragment:\n%s", queries[1])
+	for _, q := range queries {
+		if strings.Contains(q, "s0:") && strings.Contains(q, "s1:") {
+			t.Errorf("a request asks for two searches, so one slow search can time out the other:\n%s", q)
+		}
 	}
-	if strings.Contains(queries[2], "s1:") || strings.Contains(queries[2], "fragment linkPR") || !strings.Contains(queries[2], "first: 1, after: $a0") {
-		t.Errorf("second page should ask only for search 0's remaining 1, after its cursor, without unused fragments:\n%s", queries[2])
+	var second map[string]string
+	for _, v := range varSets {
+		if v["a0"] != "" {
+			second = v
+		}
 	}
-	if varSets[2]["a0"] != "c1" || varSets[2]["q0"] != searches[0].query {
-		t.Errorf("second page vars = %v", varSets[2])
+	if second["a0"] != "c1" || second["q0"] != searches[0].query {
+		t.Errorf("second page vars = %v, want search 0 after cursor c1", second)
+	}
+	if last := queries[len(queries)-1]; !strings.Contains(last, "first: 1, after: $a0") || strings.Contains(last, "fragment linkPR") {
+		t.Errorf("second page should ask only for the remaining 1, after its cursor, without unused fragments:\n%s", last)
 	}
 }
 
@@ -397,7 +416,7 @@ func TestRunSearchesStopsWithoutProgress(t *testing.T) {
 			requests++
 			return []byte(`{"data": {"viewer": {"login": "me"}, "s0": ` + c.pages[requests-1] + `}}`), nil
 		}
-		if _, err := runSearches(context.Background(), post, []prSearch{{"q", searchMax, prOpen}}); err != nil {
+		if _, err := runSearches(context.Background(), post, []prSearch{{"q", searchMax, prOpen}}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if requests != c.want {
@@ -406,24 +425,71 @@ func TestRunSearchesStopsWithoutProgress(t *testing.T) {
 	}
 }
 
+func TestRunSearchesShrinksTimedOutPages(t *testing.T) {
+	noRetryDelay(t)
+	sizes := &pageSizer{}
+	var firsts []string
+	post := func(_ context.Context, query string, _ map[string]string) ([]byte, error) {
+		first := query[strings.Index(query, "first: ")+len("first: "):]
+		first = first[:strings.IndexAny(first, ",)")]
+		firsts = append(firsts, first)
+		if first != "7" {
+			return []byte("<html>502 Bad Gateway</html>"), fmt.Errorf("gh: HTTP 502")
+		}
+		return []byte(`{"data": {"s0": ` + searchPage(false, "", 1) + `}}`), nil
+	}
+	res, err := runSearches(context.Background(), post, []prSearch{{"q", searchMax, prOpen}}, sizes)
+	if err != nil || res.failed[0] || len(res.found[0]) != 1 {
+		t.Fatalf("err %v, failed %v, found %d: want the search to succeed at a smaller page", err, res.failed, len(res.found[0]))
+	}
+	if !slices.Equal(firsts, []string{"15", "7"}) {
+		t.Errorf("page sizes asked %v, want 15, then half of it", firsts)
+	}
+	if got := sizes.get(prOpen); got != 7 {
+		t.Errorf("remembered size %d, want 7, so the next refresh doesn't time out again", got)
+	}
+	if got := sizes.get(prMerged); got != defaultPageSize[prMerged] {
+		t.Errorf("merged size %d, want the default: another kind of search is unaffected", got)
+	}
+
+	clean := func(context.Context, string, map[string]string) ([]byte, error) {
+		return []byte(`{"data": {"s0": ` + searchPage(false, "", 1) + `}}`), nil
+	}
+	for range 20 {
+		if _, err := runSearches(context.Background(), clean, []prSearch{{"q", searchMax, prOpen}}, sizes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := sizes.get(prOpen); got != defaultPageSize[prOpen] {
+		t.Errorf("size %d after clean refreshes, want it back at %d", got, defaultPageSize[prOpen])
+	}
+
+	always := func(context.Context, string, map[string]string) ([]byte, error) {
+		return nil, fmt.Errorf("gh: HTTP 504")
+	}
+	sizes = &pageSizer{}
+	res, err = runSearches(context.Background(), always, []prSearch{{"q", searchMax, prOpen}}, sizes)
+	if err == nil || !res.failed[0] || sizes.get(prOpen) != minPageSize {
+		t.Errorf("err %v, failed %v, size %d: want a failed search once pages reach %d", err, res.failed, sizes.get(prOpen), minPageSize)
+	}
+}
+
 func TestRunSearchesPartialFailure(t *testing.T) {
-	delay := graphQLRetryDelay
-	graphQLRetryDelay = 0
-	t.Cleanup(func() { graphQLRetryDelay = delay })
+	noRetryDelay(t)
 	searches := []prSearch{{"a", searchMax, prOpen}, {"b", searchMax, prLink}}
-	requests := 0
+	var requests atomic.Int32
 	post := func(context.Context, string, map[string]string) ([]byte, error) {
-		requests++
+		requests.Add(1)
 		return []byte(`{"data": {"viewer": {"login": "me"}, "rateLimit": {"limit": 5000, "remaining": 4000, "resetAt": "2026-11-10T01:00:00Z"},
 			"s0": {"pageInfo": {"hasNextPage": false}, "nodes": [{"number": 1}, null]}, "s1": null},
 			"errors": [{"message": "SAML enforcement blocks this"}]}`), fmt.Errorf("gh: exit status 1")
 	}
-	res, err := runSearches(context.Background(), post, searches)
+	res, err := runSearches(context.Background(), post, searches, nil)
 	if err == nil || !strings.Contains(err.Error(), "SAML") {
 		t.Errorf("err = %v, want the GraphQL error", err)
 	}
-	if requests != 1 {
-		t.Errorf("%d requests, want 1: partial data isn't retried", requests)
+	if got := requests.Load(); got != 2 {
+		t.Errorf("%d requests, want 2: one per search, and partial data isn't retried", got)
 	}
 	if res.login != "me" || len(res.found[0]) != 1 || !slices.Equal(res.failed, []bool{false, true}) || res.rate.Remaining != 4000 {
 		t.Errorf("login %q, found %d, failed %v, rate %+v: want the parts that came back kept, a PR you can't see skipped, and the null search failed", res.login, len(res.found[0]), res.failed, res.rate)
@@ -444,14 +510,57 @@ func TestRunSearchesPartialFailure(t *testing.T) {
 		}
 	}
 
-	requests = 0
+	requests.Store(0)
 	post = func(context.Context, string, map[string]string) ([]byte, error) {
-		requests++
+		requests.Add(1)
 		return nil, fmt.Errorf("gh: API rate limit exceeded for user ID 1")
 	}
-	res, err = runSearches(context.Background(), post, searches)
-	if !isRateLimited(err) || requests != 1 || !slices.Equal(res.failed, []bool{true, true}) {
-		t.Errorf("rate limited: err %v, %d requests, failed %v; want no retry and every search failed", err, requests, res.failed)
+	res, err = runSearches(context.Background(), post, searches[:1], nil)
+	if !isRateLimited(err) || requests.Load() != 1 || !slices.Equal(res.failed, []bool{true}) {
+		t.Errorf("rate limited: err %v, %d requests, failed %v; want no retry and the search failed", err, requests.Load(), res.failed)
+	}
+}
+
+func TestRunSearchesStopsAtRateLimit(t *testing.T) {
+	var requests atomic.Int32
+	post := func(context.Context, string, map[string]string) ([]byte, error) {
+		requests.Add(1)
+		return nil, fmt.Errorf("gh: API rate limit exceeded for user ID 1")
+	}
+	searches := make([]prSearch, 12)
+	for i := range searches {
+		searches[i] = prSearch{"q", 100, prLink}
+	}
+	res, err := runSearches(context.Background(), post, searches, nil)
+	if !isRateLimited(err) || !slices.Equal(res.failed, slices.Repeat([]bool{true}, len(searches))) {
+		t.Fatalf("err %v, failed %v: want every search failed", err, res.failed)
+	}
+	if got := requests.Load(); got > searchConcurrency {
+		t.Errorf("%d requests after a rate limit, want at most the %d already in flight", got, searchConcurrency)
+	}
+}
+
+func TestSearchScope(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.GitHub.Organizations = nil
+	if got := cfg.searchScope(); got != "" {
+		t.Errorf("scope %q with no organizations, want none", got)
+	}
+	cfg.GitHub.Organizations = []string{"acme", "other"}
+	cfg.Repos = []RepoConfig{{Name: "acme/app", Path: "app"}, {Name: "me/tool", Path: "tool"}}
+	if got, want := cfg.searchScope(), "org:acme org:other repo:me/tool"; got != want {
+		t.Errorf("scope %q, want %q", got, want)
+	}
+	for i, s := range prSearches(cfg, time.Now()) {
+		if !strings.HasSuffix(s.query, " org:acme org:other repo:me/tool") {
+			t.Errorf("search %d query %q lacks the scope", i, s.query)
+		}
+	}
+	cfg.GitHub.Organizations = []string{strings.Repeat("a", 250)}
+	for i, s := range prSearches(cfg, time.Now()) {
+		if len(s.query) > searchQueryMax || strings.Contains(s.query, "org:") {
+			t.Errorf("search %d query is %d long with a scope that cannot fit, want it unscoped", i, len(s.query))
+		}
 	}
 }
 

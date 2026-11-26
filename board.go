@@ -44,6 +44,7 @@ type Board struct {
 
 	ghPause ghPause
 	ghRate  ghRate
+	ghPages pageSizer
 
 	// details caches what the detail pane fetches on demand; loadJira and loadPR are replaced in tests.
 	details  detailCache
