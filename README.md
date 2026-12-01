@@ -101,7 +101,7 @@ Some builds expect sibling checkouts at a relative path, such as mattermost/matt
 "worktree_links": ["~/src/enterprise"]
 ```
 
-Once a session is running, its row gets **Open in the browser**, **Open in a terminal** and **Stop**, which closes the tmux window and keeps the worktree. Terminals open on different tasks don't switch each other's window, and closing a browser terminal's tab or detaching (Ctrl-b d) leaves the session running.
+Once a session is running, its row gets **Open in the browser**, **Open in a terminal** and **Stop**, which closes the tmux window and keeps the worktree. Terminals open on different tasks don't switch each other's window, and closing a browser terminal's tab or detaching (Ctrl-b d) leaves the session running. The **Aa** button at the top right of the browser terminal sets its font and size; the choice is kept in that browser only, and the font has to be installed on the device you're viewing from.
 
 On a phone, the board uses larger buttons. On a phone or tablet, while the on-screen keyboard is open, the browser terminal adds a row of Esc, Tab, Shift-Tab, Ctrl and arrow keys above it; with a physical keyboard attached the on-screen one stays closed, and so does the row. Ctrl applies to the next key you type or arrow you tap, so Ctrl then b, d detaches.
 
