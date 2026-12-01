@@ -619,9 +619,9 @@ func TestReviewRowsForTaskPRs(t *testing.T) {
 }
 
 func TestParseWorktrees(t *testing.T) {
-	out := []byte("worktree /src/mm\nHEAD abc\nbranch refs/heads/master\n\nworktree /src/mm-wt/MM-5\nHEAD def\nbranch refs/heads/MM-5-fix\n\nworktree /src/detached\nHEAD 123\ndetached\n")
+	out := []byte("worktree /src/mm\nHEAD abc\nbranch refs/heads/master\n\nworktree /src/mm-wt/MM-5\nHEAD def\nbranch refs/heads/MM-5-fix\n\nworktree /src/detached\nHEAD 123\ndetached\n\nworktree /src/mm-wt/MM-6\nHEAD 456\nbranch refs/heads/MM-6-gone\nprunable gitdir file points to non-existent location\n")
 	wts := parseWorktrees(out)
-	if len(wts) != 3 {
+	if len(wts) != 4 {
 		t.Fatalf("got %d worktrees", len(wts))
 	}
 	if wts[1].Path != "/src/mm-wt/MM-5" || wts[1].Branch != "MM-5-fix" {
@@ -632,6 +632,9 @@ func TestParseWorktrees(t *testing.T) {
 	}
 	if !wts[0].Main || wts[1].Main || wts[2].Main {
 		t.Error("only the first worktree is the main checkout")
+	}
+	if wts[1].Missing || !wts[3].Missing || wts[3].Branch != "MM-6-gone" {
+		t.Errorf("only a prunable worktree is missing: %+v, %+v", wts[1], wts[3])
 	}
 }
 
@@ -1625,6 +1628,8 @@ func TestStartPlan(t *testing.T) {
 	}{
 		{"existing worktree resumes", Task{Key: "MM-1", Worktree: &Worktree{Repo: "mattermost/mattermost", Path: "/wt/x", Branch: "MM-1-x"}, PR: openPR},
 			nil, StartPlan{Mode: StartResume, Repo: "mattermost/mattermost", Path: "/wt/x", Branch: "MM-1-x"}},
+		{"deleted worktree is restored in place", Task{Key: "MM-1", Worktree: &Worktree{Repo: "mattermost/mattermost", Path: "/wt/x", Branch: "MM-1-x", Missing: true}},
+			map[string][]string{"mattermost/mattermost": {"MM-1-x"}}, StartPlan{Mode: StartRestore, Repo: "mattermost/mattermost", Path: "/wt/x", Branch: "MM-1-x"}},
 		{"local branch", Task{Key: "MM-1"}, map[string][]string{"mattermost/mattermost": {"master", "mm-1-old"}},
 			StartPlan{Mode: StartBranch, Repo: "mattermost/mattermost", Path: "/src/mattermost-MM-1", Branch: "mm-1-old"}},
 		{"PR repo's branch wins", Task{Key: "MM-1", PR: openPR}, map[string][]string{"mattermost/mattermost": {"MM-1-a"}, "mattermost/mmetl": {"MM-1-b"}},

@@ -87,7 +87,7 @@ A task with no session gets two start buttons, which run your coding agent, `age
 
 taskboard works out where the work lives:
 
-1. If the task has a worktree, it opens a window there and runs `agent_resume_command` (default `claude --continue`, or plain `claude` where Claude has never run).
+1. If the task has a worktree, it opens a window there and runs `agent_resume_command` (default `claude --continue`, or plain `claude` where Claude has never run). If the worktree's folder was deleted, it first adds the worktree again at the same path on the same branch.
 2. Otherwise, if a local branch contains the ticket key, it adds a worktree for that branch.
 3. Otherwise, if the task has an open PR, it adds a worktree and runs `gh pr checkout`.
 4. Otherwise it asks for the repo and a branch name, and creates the branch from the repo's `base_branch` (default: what `origin/HEAD` points at).
