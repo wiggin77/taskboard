@@ -19,9 +19,11 @@ type StartMode string
 
 const (
 	StartResume StartMode = "resume"
-	StartBranch StartMode = "branch"
-	StartPR     StartMode = "pr"
-	StartNew    StartMode = "new"
+	// StartRestore re-adds a worktree whose folder was deleted, at the same path so the agent can resume there.
+	StartRestore StartMode = "restore"
+	StartBranch  StartMode = "branch"
+	StartPR      StartMode = "pr"
+	StartNew     StartMode = "new"
 )
 
 type StartPlan struct {
@@ -62,7 +64,11 @@ func localRepos(cfg *Config) []RepoConfig {
 // branches maps repo names to their local branches, newest first.
 func startPlan(cfg *Config, t Task, branches map[string][]string) (StartPlan, error) {
 	if wt := t.Worktree; wt != nil {
-		return StartPlan{Mode: StartResume, Repo: wt.Repo, Path: wt.Path, Branch: wt.Branch}, nil
+		mode := StartResume
+		if wt.Missing {
+			mode = StartRestore
+		}
+		return StartPlan{Mode: mode, Repo: wt.Repo, Path: wt.Path, Branch: wt.Branch}, nil
 	}
 	repos := localRepos(cfg)
 	if len(repos) == 0 {
@@ -198,7 +204,8 @@ func startSession(ctx context.Context, cfg *Config, key string, p StartPlan) (st
 			return "", err
 		}
 	}
-	command := cfg.agent(p.Mode == StartResume && canResume(cfg, p.Path))
+	resume := p.Mode == StartResume || p.Mode == StartRestore
+	command := cfg.agent(resume && canResume(cfg, p.Path))
 	return openWindow(ctx, cfg, key, p.Path, strings.ReplaceAll(command, "{key}", key))
 }
 
@@ -246,17 +253,12 @@ func createWorktree(ctx context.Context, cfg *Config, p StartPlan) error {
 		return fmt.Errorf("unknown repo %s", p.Repo)
 	}
 	dir := r.Dir()
-	if _, err := os.Lstat(p.Path); err == nil {
-		return fmt.Errorf("%s already exists", p.Path)
-	}
-	parent := filepath.Dir(p.Path)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return err
-	}
-	if err := ensureLinks(parent, cfg.WorktreeLinks); err != nil {
+	if err := prepareWorktreeDir(cfg, p.Path); err != nil {
 		return err
 	}
 	switch p.Mode {
+	case StartRestore:
+		return restoreWorktree(ctx, r, p.Path, p.Branch)
 	case StartBranch:
 		_, err := runCmd(ctx, dir, "git", "worktree", "add", p.Path, p.Branch)
 		return err
@@ -286,6 +288,29 @@ func createWorktree(ctx context.Context, cfg *Config, p StartPlan) error {
 		return err
 	}
 	return fmt.Errorf("unknown start mode %q", p.Mode)
+}
+
+func prepareWorktreeDir(cfg *Config, path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("%s already exists", path)
+	}
+	parent := filepath.Dir(path)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	return ensureLinks(parent, cfg.WorktreeLinks)
+}
+
+// restoreWorktree drops git's record of a deleted worktree, which blocks adding one at its path, and adds it again.
+func restoreWorktree(ctx context.Context, r RepoConfig, path, branch string) error {
+	if branch == "" {
+		return fmt.Errorf("%s was deleted and had no branch to restore; clean it up instead", path)
+	}
+	if _, err := runCmd(ctx, r.Dir(), "git", "worktree", "remove", path); err != nil {
+		return err
+	}
+	_, err := runCmd(ctx, r.Dir(), "git", "worktree", "add", path, branch)
+	return err
 }
 
 func baseRef(ctx context.Context, r RepoConfig) (string, error) {
@@ -409,16 +434,26 @@ func removalCheck(status, unpushed []byte, head string, pr *PR) Removal {
 	return r
 }
 
-func checkWorktree(ctx context.Context, wt Worktree, pr *PR) (Removal, error) {
-	status, err := runCmd(ctx, wt.Path, "git", "status", "--porcelain")
+func checkWorktree(ctx context.Context, r RepoConfig, wt Worktree, pr *PR) (Removal, error) {
+	dir, rev := wt.Path, "HEAD"
+	var status []byte
+	if wt.Missing {
+		// The files are gone, so only the branch's commits are left to lose.
+		if wt.Branch == "" {
+			return Removal{}, nil
+		}
+		dir, rev = r.Dir(), "refs/heads/"+wt.Branch
+	} else {
+		var err error
+		if status, err = runCmd(ctx, dir, "git", "status", "--porcelain"); err != nil {
+			return Removal{}, err
+		}
+	}
+	head, err := runCmd(ctx, dir, "git", "rev-parse", rev)
 	if err != nil {
 		return Removal{}, err
 	}
-	head, err := runCmd(ctx, wt.Path, "git", "rev-parse", "HEAD")
-	if err != nil {
-		return Removal{}, err
-	}
-	unpushed, err := runCmd(ctx, wt.Path, "git", "log", "--format=%h %s", "HEAD", "--not", "--remotes")
+	unpushed, err := runCmd(ctx, dir, "git", "log", "--format=%h %s", rev, "--not", "--remotes")
 	if err != nil {
 		return Removal{}, err
 	}
@@ -452,7 +487,7 @@ func removeWorktree(ctx context.Context, cfg *Config, wt *Worktree, sess *Sessio
 			return rm, r, fmt.Errorf("unknown repo %s", wt.Repo)
 		}
 		var err error
-		if rm, err = checkWorktree(ctx, *wt, pr); err != nil {
+		if rm, err = checkWorktree(ctx, r, *wt, pr); err != nil {
 			return rm, r, err
 		}
 		if !rm.Clean() && !force {
@@ -632,15 +667,18 @@ func startReview(ctx context.Context, cfg *Config, l PRLink) (string, error) {
 	resume := l.Review != nil && l.Review.Worktree != nil
 	dir := worktreePath(cfg, r, "pr"+strconv.Itoa(l.Number))
 	if resume {
-		dir = l.Review.Worktree.Path
+		wt := l.Review.Worktree
+		dir = wt.Path
+		if wt.Missing {
+			if err := prepareWorktreeDir(cfg, dir); err != nil {
+				return "", err
+			}
+			if err := restoreWorktree(ctx, r, dir, wt.Branch); err != nil {
+				return "", err
+			}
+		}
 	} else {
-		if _, err := os.Lstat(dir); err == nil {
-			return "", fmt.Errorf("%s already exists", dir)
-		}
-		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
-			return "", err
-		}
-		if err := ensureLinks(filepath.Dir(dir), cfg.WorktreeLinks); err != nil {
+		if err := prepareWorktreeDir(cfg, dir); err != nil {
 			return "", err
 		}
 		if err := fetchReviewRef(ctx, r, l.Number); err != nil {

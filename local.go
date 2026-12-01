@@ -21,6 +21,8 @@ type Worktree struct {
 	Branch string
 	Key    string
 	Main   bool
+	// Missing is a worktree git still lists whose folder was deleted.
+	Missing bool
 }
 
 type Plan struct {
@@ -105,6 +107,8 @@ func parseWorktrees(out []byte) []Worktree {
 			wts = append(wts, Worktree{Path: dir, Main: len(wts) == 0})
 		} else if ref, ok := strings.CutPrefix(line, "branch "); ok && len(wts) > 0 {
 			wts[len(wts)-1].Branch = strings.TrimPrefix(ref, "refs/heads/")
+		} else if strings.HasPrefix(line, "prunable") && len(wts) > 0 {
+			wts[len(wts)-1].Missing = true
 		}
 	}
 	return wts
