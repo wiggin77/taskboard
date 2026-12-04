@@ -134,7 +134,7 @@ security import mac-laptop.p12 -k ~/Library/Keychains/login.keychain-db -P '<pas
 
 ## Tab groups
 
-The optional tab groups extension (Chrome, Edge, Firefox 140+) opens each ticket's Jira issue, PR, plan and terminal in a browser tab group named after the ticket. Review rows join the group of their PR's ticket, taken from its branch name, then its title, then the first key in its description. Only plain clicks are grouped; without the extension, links open as usual.
+The optional tab groups extension (Chrome, Edge, Firefox 140+) opens each ticket's Jira issue, PR, plan and terminal in a browser tab group named after the ticket. Review rows join the group of their PR's ticket, taken from its branch name, then its title, then the first key in its description. Tabs open in the background in the board's window, so you can open a row's PR, ticket and terminal in turn without leaving the board; a link whose tab is already open there leaves it as it is. To switch to each tab instead, turn on Switch to each tab a link opens in the extension's options. Only plain clicks are grouped; without the extension, links open as usual, and Ctrl-click (Cmd-click on a Mac) or a middle click opens one in the background.
 
 To install it, click the puzzle-piece button in the board's header and follow the install page:
 

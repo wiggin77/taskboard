@@ -60,4 +60,8 @@ document.getElementById("add").addEventListener("submit", e => {
   }, err => { status.textContent = String(err); });
 });
 
+const switchBox = document.getElementById("switch");
+api.storage.local.get("switchToTab").then(({ switchToTab }) => { switchBox.checked = switchToTab === true; });
+switchBox.addEventListener("change", () => api.storage.local.set({ switchToTab: switchBox.checked }));
+
 load().then(render);
