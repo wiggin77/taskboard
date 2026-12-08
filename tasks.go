@@ -22,6 +22,7 @@ const (
 	StageInReview
 	StageCoding
 	StageTicket
+	StagePlanBacklog
 	StageCleanup
 	StageDone
 )
@@ -44,6 +45,7 @@ var stageInfo = map[Stage]stageMeta{
 	StageInReview:          {"In review", "active", groupWaiting, 3},
 	StageCoding:            {"Coding", "active", groupInProgress, 2},
 	StageTicket:            {"Not started", "idle", groupNotStarted, 0},
+	StagePlanBacklog:       {"Plan in backlog", "idle", groupPlans, 1},
 	StageCleanup:           {"Done, clean up", "needs", groupCleanup, 6},
 	StageDone:              {"Done", "ok", groupDone, 6},
 }
@@ -55,6 +57,7 @@ const (
 	groupNotStarted = "Not started"
 	groupEpics      = "Epics"
 	groupCleanup    = "Needs clean-up"
+	groupPlans      = "Plans"
 	groupDone       = "Done"
 )
 
@@ -67,6 +70,7 @@ type Task struct {
 	JiraStatus    string
 	JiraDone      bool
 	JiraMissing   bool
+	Priority      string
 	NoTicket      bool
 	Epic          bool
 	Parent        string
@@ -89,6 +93,18 @@ func taskGroup(t Task) string {
 		return groupEpics
 	}
 	return stageInfo[t.Stage].group
+}
+
+func (t Task) PriorityClass() string {
+	switch t.Priority {
+	case "Highest", "Blocker", "Critical":
+		return "prio-top"
+	case "High", "Major":
+		return "prio-high"
+	case "Low", "Lowest", "Minor", "Trivial":
+		return "prio-low"
+	}
+	return ""
 }
 
 func (t Task) NeedsCleanup() bool { return t.Stage == StageCleanup }
@@ -187,6 +203,9 @@ func progressStage(t *Task) Stage {
 	if t.JiraDone {
 		return StageDone
 	}
+	if t.Plan != nil && t.Plan.Backlog {
+		return StagePlanBacklog
+	}
 	if t.Plan != nil && !t.Plan.Approved {
 		return StagePlanning
 	}
@@ -233,6 +252,7 @@ func buildTasks(cfg *Config, s sources, now time.Time) []Task {
 		t.Summary = is.Summary
 		t.JiraStatus = is.Status
 		t.JiraDone = is.Done
+		t.Priority = is.Priority
 		t.Updated = is.Updated
 		t.Epic = is.Epic
 		if is.Parent != "" {
@@ -319,17 +339,12 @@ type EpicGroup struct {
 	Done     int
 }
 
-// EpicChild is read-only. OnBoard children also have a full row in a stage section, which holds their actions.
+// EpicChild's Task is the board's row when OnBoard, otherwise a ticket-only task that Board.Task also serves, so
+// a session can be started from the epic.
 type EpicChild struct {
-	Key        string
-	Summary    string
-	JiraURL    string
-	Status     string
-	Done       bool
-	Assignee   string
-	OnBoard    bool
-	StageLabel string
-	Tone       string
+	Task
+	Assignee string
+	OnBoard  bool
 }
 
 // buildEpics expects tasks in board order. Children come from both the tasks' parents and the
@@ -351,9 +366,8 @@ func buildEpics(cfg *Config, tasks []Task, children map[string][]JiraIssue) []Ep
 				continue
 			}
 			seen[t.Key] = true
-			c := EpicChild{Key: t.Key, Summary: t.Summary, JiraURL: t.JiraURL, Status: t.JiraStatus, Done: t.JiraDone,
-				OnBoard: true, StageLabel: t.StageLabel(), Tone: t.Tone()}
-			if c.Done {
+			c := EpicChild{Task: t, OnBoard: true}
+			if c.JiraDone {
 				done = append(done, c)
 			} else {
 				onBoard = append(onBoard, c)
@@ -364,8 +378,11 @@ func buildEpics(cfg *Config, tasks []Task, children map[string][]JiraIssue) []Ep
 				continue
 			}
 			seen[is.Key] = true
-			c := EpicChild{Key: is.Key, Summary: is.Summary, JiraURL: cfg.issueURL(is.Key), Status: is.Status, Done: is.Done, Assignee: is.Assignee}
-			if c.Done {
+			t := Task{Key: is.Key, Summary: is.Summary, JiraURL: cfg.issueURL(is.Key), JiraStatus: is.Status, JiraDone: is.Done,
+				Priority: is.Priority, Parent: epic.Key, ParentSummary: epic.Summary, ParentURL: epic.JiraURL}
+			t.Stage = stageFor(&t)
+			c := EpicChild{Task: t, Assignee: is.Assignee}
+			if c.JiraDone {
 				done = append(done, c)
 			} else {
 				open = append(open, c)

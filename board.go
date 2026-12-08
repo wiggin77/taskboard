@@ -165,9 +165,14 @@ func (b *Board) Snapshot() Snapshot {
 }
 
 func (b *Board) Task(key string) (Task, bool) {
-	tasks := b.Snapshot().Tasks
-	if i := slices.IndexFunc(tasks, func(t Task) bool { return t.Key == key }); i >= 0 {
-		return tasks[i], true
+	snap := b.Snapshot()
+	if i := slices.IndexFunc(snap.Tasks, func(t Task) bool { return t.Key == key }); i >= 0 {
+		return snap.Tasks[i], true
+	}
+	for _, e := range snap.Epics {
+		if i := slices.IndexFunc(e.Children, func(c EpicChild) bool { return !c.OnBoard && c.Key == key }); i >= 0 {
+			return e.Children[i].Task, true
+		}
 	}
 	return Task{}, false
 }

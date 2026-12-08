@@ -63,11 +63,11 @@ ul.tasks{list-style:none;margin:0;padding:0;background:var(--surface);border:1px
 .task:hover{background:var(--hover)}
 .task::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--tone)}
 .task.tone-idle::before{background:transparent}
-.task.highlighted{background:color-mix(in srgb,var(--link) var(--highlight-tint),var(--surface))}
+.task.highlighted,.child.highlighted{background:color-mix(in srgb,var(--link) var(--highlight-tint),var(--surface))}
 .mark{position:absolute;left:3px;top:0;bottom:0;width:calc(1.35rem - 3px);display:flex;justify-content:center;padding:1.15rem 0 0;
   border:0;background:none;color:var(--faint);cursor:pointer;opacity:0;transition:opacity .12s,color .12s}
 .mark svg{width:12px;height:12px}
-.task:hover .mark,.mark:focus-visible{opacity:1}
+.task:hover .mark,.child:hover .mark,.mark:focus-visible{opacity:1}
 .mark:hover{color:var(--link)}
 .mark:focus-visible{outline-offset:-2px}
 .highlighted .mark{opacity:1;color:var(--link)}
@@ -126,12 +126,19 @@ a:hover{text-decoration:underline}
 .epic>summary{font-size:.8125rem;font-weight:550;color:var(--muted);margin:0 0 .45rem}
 .epic>summary .name{color:var(--ink);overflow-wrap:anywhere}
 .epic[open]>summary .name{display:none}
-.child{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:.25rem .65rem;padding:.5rem 1.1rem .5rem 2.1rem;
+.child{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:.25rem .65rem;padding:.5rem 1.1rem .5rem 2.1rem;
   border-top:1px solid var(--line);font-size:.8125rem}
 .child .key{margin:0}
 .child a.key{color:var(--link)}
 .child-summary{overflow-wrap:anywhere}
 .child .meta{white-space:nowrap}
+.child .mark{align-items:center;padding:0}
+.child .links{margin:0;gap:.2rem .65rem;justify-content:flex-end}
+.prio{display:inline-block;margin-right:.5rem;padding:0 .35rem;border:1px solid var(--line);border-radius:5px;vertical-align:1px;
+  font-size:.6875rem;font-weight:600;line-height:1.45;color:var(--muted)}
+.prio-top{color:var(--fail);border-color:color-mix(in srgb,var(--fail) 45%,var(--line))}
+.prio-high{color:var(--ink);border-color:color-mix(in srgb,var(--ink) 30%,var(--line))}
+.prio-low{opacity:.75}
 .child-done{color:var(--muted)}
 .child-done .key,.child-done .stage{opacity:.7}
 .task.jumped{background:color-mix(in srgb,var(--link) var(--highlight-tint),var(--surface))}
@@ -141,7 +148,8 @@ a:hover{text-decoration:underline}
   .task{grid-template-columns:minmax(0,1fr)}
   .where{grid-column:1;grid-row:auto;max-width:20rem}
   .child{grid-template-columns:auto minmax(0,1fr)}
-  .child .stage,.child .meta{grid-column:2}
+  .child .stage,.child .meta,.child .links{grid-column:2}
+  .child .links{justify-content:flex-start}
 }
 .phone .bar{flex-wrap:wrap;row-gap:.5rem}
 .phone .get-extension{display:none}
@@ -155,6 +163,7 @@ a:hover{text-decoration:underline}
 .phone .links{gap:0 .9rem}
 .phone .links>a:not(.icon){line-height:40px}
 .phone .child{padding-left:2.5rem}
+.phone .child .mark{padding:0}
 .phone .child a.key{padding:.45rem .55rem}
 </style>
 </head>
@@ -211,10 +220,15 @@ a:hover{text-decoration:underline}
     <ul class="tasks">
     {{template "taskrow" (row .Task $)}}
     {{range .Children}}
-      <li class="child{{if .OnBoard}} tone-{{.Tone}}{{end}}{{if .Done}} child-done{{end}}">
+      <li class="child{{if .OnBoard}} tone-{{.Tone}}{{end}}{{if .JiraDone}} child-done{{end}}{{if index $.Highlighted .Key}} highlighted{{end}}" data-id="{{.Key}}">
+        {{if $.CanAct}}{{template "highlightbutton" (index $.Highlighted .Key)}}{{end}}
         {{if .OnBoard}}<a class="key" href="#" data-goto="{{.Key}}" title="Go to its row">{{.Key}}</a>{{else}}<a class="key" href="{{.JiraURL}}" target="{{.JiraURL}}" data-tab data-group="{{.Key}}" title="Open in Jira">{{.Key}}</a>{{end}}
-        <span class="child-summary">{{.Summary}}</span>
-        {{if .OnBoard}}<span class="stage">{{.StageLabel}}</span>{{else}}<span class="meta">{{.Status}}, {{or .Assignee "unassigned"}}</span>{{end}}
+        <span class="child-summary">{{template "priority" .Task}}{{.Summary}}</span>
+        {{if .OnBoard}}<span class="stage">{{.StageLabel}}</span>{{else}}<span class="meta">{{.JiraStatus}}, {{or .Assignee "unassigned"}}</span>{{end}}
+        <div class="links">
+          <a href="{{.JiraURL}}" target="{{.JiraURL}}" data-tab data-group="{{.Key}}">Jira</a>
+          {{template "controls" (taskControls .Task $)}}
+        </div>
       </li>
     {{end}}
     </ul>
@@ -329,7 +343,7 @@ function flashIcon(button, state, label) {
     button.setAttribute("aria-label", old);
   }, 1500);
 }
-const cards = () => document.querySelectorAll(".task[data-id]");
+const cards = () => document.querySelectorAll(".task[data-id], .child[data-id]");
 const highlightChip = document.querySelector(".to-highlight");
 function setHighlighted(card, on) {
   card.classList.toggle("highlighted", on);
@@ -342,11 +356,15 @@ function setHighlighted(card, on) {
 }
 const highlightSection = document.getElementById("highlighted");
 let shownHighlights = "";
-// An epic with work of its own has a row in its stage section and another in its epic group; copy only one.
+// A key can have several rows: an epic in its stage section and its epic group, a child in its stage section and
+// under its epic. Copy one, preferring a full row to a child row.
 function showHighlights() {
-  const seen = new Set();
-  const rows = [...document.querySelectorAll(".task.highlighted")]
-    .filter(c => !highlightSection.contains(c) && !seen.has(c.dataset.id) && seen.add(c.dataset.id));
+  const byId = new Map();
+  for (const c of document.querySelectorAll(".task.highlighted, .child.highlighted")) {
+    const prev = byId.get(c.dataset.id);
+    if (!highlightSection.contains(c) && (!prev || prev.classList.contains("child") && c.classList.contains("task"))) byId.set(c.dataset.id, c);
+  }
+  const rows = [...byId.values()];
   const ids = rows.map(c => c.dataset.id).join(" ");
   if (ids === shownHighlights) return;
   shownHighlights = ids;
@@ -363,8 +381,9 @@ function applyHighlights(ids) {
   showHighlights();
 }
 async function toggleHighlight(button) {
-  const id = button.closest(".task").dataset.id;
-  const on = !button.closest(".task").classList.contains("highlighted");
+  const row = button.closest("[data-id]");
+  const id = row.dataset.id;
+  const on = !row.classList.contains("highlighted");
   const same = () => [...cards()].filter(c => c.dataset.id === id);
   for (const card of same()) setHighlighted(card, on);
   showHighlights();
@@ -385,7 +404,7 @@ function reveal(card) {
   card.scrollIntoView({ block: "center" });
 }
 function goToRow(key) {
-  const card = [...cards()].find(c => c.dataset.id === key && !c.closest("#epics, #highlighted"));
+  const card = [...document.querySelectorAll(".task[data-id]")].find(c => c.dataset.id === key && !c.closest("#epics, #highlighted"));
   if (!card) return;
   reveal(card);
   card.classList.add("jumped");
@@ -515,7 +534,7 @@ taskboardExtension.onInstalled(state => {
     <li class="task tone-{{.Tone}}{{if index $p.Highlighted .Key}} highlighted{{end}}" data-id="{{.Key}}">
       {{if $p.CanAct}}{{template "highlightbutton" (index $p.Highlighted .Key)}}{{end}}
       <div class="title">
-        <p><span class="key">{{.DisplayKey}}</span>{{if .Epic}}<span class="badge">Epic</span>{{end}}{{.Summary}}</p>
+        <p><span class="key">{{.DisplayKey}}</span>{{if .Epic}}<span class="badge">Epic</span>{{end}}{{template "priority" .Task}}{{.Summary}}</p>
       </div>
       <div class="where">
         <p class="stage">{{.StageLabel}}</p>
@@ -529,11 +548,13 @@ taskboardExtension.onInstalled(state => {
         {{if .Parent}}{{if index $p.EpicGroups .Parent}}<a href="#epic-{{.Parent}}" data-to-epic="{{.Parent}}" title="{{.ParentSummary}}">epic {{.Parent}}</a>{{else}}<a href="{{.ParentURL}}" target="{{.ParentURL}}" data-tab data-group="{{.Parent}}" title="{{.ParentSummary}}">epic {{.Parent}}</a>{{end}}{{end}}
         {{with .PR}}<a href="{{.URL}}" target="{{.URL}}" data-tab data-group="{{$.Key}}">PR #{{.Number}}{{with .CI.String}} <span class="meta">{{.}}</span>{{end}}</a>{{end}}
         {{with .Worktree}}<span class="meta" title="{{.Path}}">worktree {{.Dir}}</span>{{end}}
-        {{with .Plan}}<a href="/plan/{{.Key}}" target="plan-{{.Key}}" data-tab data-group="{{$.Key}}">Plan{{if .Approved}} <span class="meta">approved</span>{{end}}</a>{{end}}
+        {{with .Plan}}<a href="/plan/{{.Key}}" target="plan-{{.Key}}" data-tab data-group="{{$.Key}}">Plan{{if .Approved}} <span class="meta">approved</span>{{else if .Backlog}} <span class="meta">backlog</span>{{end}}</a>{{end}}
         {{template "controls" (taskControls .Task $p)}}
       </div>
     </li>
 {{end}}
+
+{{define "priority"}}{{if and .Priority (not .JiraDone)}}<span class="prio {{.PriorityClass}}" title="Priority: {{.Priority}}">{{.Priority}}</span>{{end}}{{end}}
 
 {{define "marks"}}<svg class="ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><svg class="wait" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>{{end}}
 
