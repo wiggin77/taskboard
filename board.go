@@ -249,6 +249,12 @@ type fetched struct {
 	views    map[string]PRLink
 	errs     []string
 	updated  time.Time
+
+	// GitHub issues, kept apart from issues so the Jira code never sees their keys.
+	ghTickets  map[string]Ticket
+	ghResolved map[string]bool
+	ghViews    map[string]Ticket
+	ghMissing  map[string]bool
 }
 
 type localState struct {
@@ -318,6 +324,11 @@ func (b *Board) refresh(ctx context.Context) {
 		otherPRs: gh.others,
 		views:    map[string]PRLink{},
 		errs:     ghErrs,
+
+		ghTickets:  gh.tickets,
+		ghResolved: gh.resolved,
+		ghViews:    map[string]Ticket{},
+		ghMissing:  map[string]bool{},
 	}
 	if ghNotice != "" {
 		r.notices = append(r.notices, ghNotice)
@@ -338,8 +349,14 @@ func (b *Board) refresh(ctx context.Context) {
 		r.resolved[is.Key] = true
 	}
 
-	var recheck, view []string
+	var recheck, view, ghKeys []string
 	for _, key := range b.unknownKeys(sources{issues: r.issues, prs: r.prs, worktrees: loc.worktrees, sessions: ticketSessions(loc.windows)}) {
+		if _, _, ok := cfg.issueRepo(key); ok {
+			if _, found := r.ghTickets[key]; !found {
+				ghKeys = append(ghKeys, key)
+			}
+			continue
+		}
 		done, isDone := b.doneIssues[key]
 		open, isOpen := b.unlistedOpen[key]
 		switch {
@@ -372,22 +389,39 @@ func (b *Board) refresh(ctx context.Context) {
 	}()
 
 	_, leftovers := attachReviews(cfg, reviews, loc.worktrees, loc.windows)
-	if len(leftovers) > 0 {
-		var gone map[string]bool
+	if len(leftovers) > 0 || len(ghKeys) > 0 {
+		var v ghViews
 		if !time.Now().Before(b.ghPause.until) {
 			var err error
-			if r.views, gone, err = viewPRs(ctx, ghGraphQL, cfg, leftovers); err != nil {
-				r.errs = append(r.errs, "GitHub review checkouts: "+err.Error())
+			if v, err = viewGitHub(ctx, ghGraphQL, cfg, leftovers, ghKeys); err != nil {
+				r.errs = append(r.errs, "GitHub lookups: "+err.Error())
 				if isRateLimited(err) {
 					b.pauseAfter(ctx, err, ghRate{}, time.Now())
 					r.notices = []string{b.ghPause.notice()}
 				}
 			}
 		}
+		if v.prs != nil {
+			r.views = v.prs
+		}
 		for _, l := range leftovers {
-			if _, ok := r.views[l.URL]; !ok && !gone[l.URL] {
-				if v, ok := prev.views[l.URL]; ok {
-					r.views[l.URL] = v
+			if _, ok := r.views[l.URL]; !ok && !v.gonePRs[l.URL] {
+				if pv, ok := prev.views[l.URL]; ok {
+					r.views[l.URL] = pv
+				}
+			}
+		}
+		for _, key := range ghKeys {
+			switch is, ok := v.tickets[key]; {
+			case ok:
+				r.ghViews[key] = is
+			case v.missing[key]:
+				r.ghMissing[key] = true
+			default:
+				if pv, ok := prev.ghViews[key]; ok {
+					r.ghViews[key] = pv
+				} else if prev.ghMissing[key] {
+					r.ghMissing[key] = true
 				}
 			}
 		}
@@ -437,8 +471,8 @@ func (b *Board) compose(ctx context.Context, r *fetched, loc *localState, gen ui
 		loc = &l
 	}
 
-	s := sources{issues: r.issues, resolved: r.resolved, missing: r.missing, prs: r.prs,
-		worktrees: loc.worktrees, plans: loc.plans, sessions: ticketSessions(loc.windows)}
+	s := sources{issues: union(r.issues, r.ghViews, r.ghTickets), resolved: union(r.resolved, r.ghResolved), missing: union(r.missing, r.ghMissing),
+		prs: r.prs, worktrees: loc.worktrees, plans: loc.plans, sessions: ticketSessions(loc.windows)}
 	tasks := buildTasks(r.cfg, s, time.Now())
 	reviews, leftovers := attachReviews(r.cfg, r.reviews, loc.worktrees, loc.windows)
 	reviews = withoutTaskPRs(reviews, tasks, r.github.login)
@@ -720,6 +754,15 @@ func moveChild(children map[string][]Ticket, key string, is Ticket, found bool) 
 	if kids, cached := children[is.Parent]; found && cached {
 		children[is.Parent] = slices.Concat([]Ticket{is}, kids)
 	}
+}
+
+// union never returns one of its arguments, since fetched data is shared and never modified.
+func union[V any](ms ...map[string]V) map[string]V {
+	u := map[string]V{}
+	for _, m := range ms {
+		maps.Copy(u, m)
+	}
+	return u
 }
 
 func setOf(keys []string) map[string]bool {

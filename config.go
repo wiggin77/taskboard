@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,7 +36,8 @@ type Config struct {
 	Repos          []RepoConfig `json:"repos"`
 	GitHub         GitHubConfig `json:"github,omitzero"`
 
-	keyRE *regexp.Regexp
+	keyRE      *regexp.Regexp
+	issueRepos map[string]string
 }
 
 // Defaults apply when a field is empty and are never written back, so the settings page shows each one as
@@ -75,6 +77,7 @@ type RepoConfig struct {
 	Path       string `json:"path,omitempty"`
 	PlansDir   string `json:"plans_dir,omitempty"`
 	BaseBranch string `json:"base_branch,omitempty"`
+	IssueKey   string `json:"issue_key,omitempty"`
 }
 
 func (r RepoConfig) Dir() string { return expandHome(r.Path) }
@@ -212,10 +215,25 @@ func (c *Config) validate() error {
 		return errors.New("repos must list at least one repository")
 	}
 	checkouts := map[string]string{}
+	c.issueRepos = map[string]string{}
+	keys := slices.Clone(c.ProjectKeys)
 	for i := range c.Repos {
 		r := &c.Repos[i]
 		if r.Name == "" {
 			return fmt.Errorf("repos[%d].name is required", i)
+		}
+		if r.IssueKey = strings.ToUpper(strings.TrimSpace(r.IssueKey)); r.IssueKey != "" {
+			owner, name, _ := strings.Cut(r.Name, "/")
+			switch {
+			case !issueKeyRE.MatchString(r.IssueKey):
+				return fmt.Errorf("repos[%d].issue_key: %q must be letters and digits, starting with a letter", i, r.IssueKey)
+			case !ownerRE.MatchString(owner) || name == "" || strings.Contains(name, "/"):
+				return fmt.Errorf("repos[%d].name must be owner/repo to use issue_key", i)
+			case slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.IssueKey) }):
+				return fmt.Errorf("repos[%d].issue_key: %s is already a project key or another repo's issue key", i, r.IssueKey)
+			}
+			keys = append(keys, r.IssueKey)
+			c.issueRepos[r.IssueKey] = r.Name
 		}
 		if r.BaseBranch != "" && !strings.Contains(strings.Trim(r.BaseBranch, "/"), "/") {
 			return fmt.Errorf("repos[%d].base_branch must name a remote branch, like origin/main", i)
@@ -276,8 +294,8 @@ func (c *Config) validate() error {
 		return errors.New("refresh_timeout must be at least 10s")
 	}
 
-	quoted := make([]string, len(c.ProjectKeys))
-	for i, k := range c.ProjectKeys {
+	quoted := make([]string, len(keys))
+	for i, k := range keys {
 		quoted[i] = regexp.QuoteMeta(k)
 	}
 	re, err := regexp.Compile(`(?i)(?:^|[^a-z0-9])((?:` + strings.Join(quoted, "|") + `)-[0-9]+)(?:[^0-9]|$)`)
@@ -296,8 +314,60 @@ func (c *Config) findKey(s string) string {
 	return strings.ToUpper(m[1])
 }
 
+// issueRepo reports the repo and issue number of a GitHub issue key; Jira keys return ok false.
+func (c *Config) issueRepo(key string) (repo string, number int, ok bool) {
+	prefix, num, found := strings.Cut(key, "-")
+	if !found {
+		return "", 0, false
+	}
+	repo, ok = c.issueRepos[strings.ToUpper(prefix)]
+	if !ok {
+		return "", 0, false
+	}
+	number, err := strconv.Atoi(num)
+	if err != nil {
+		return "", 0, false
+	}
+	return repo, number, true
+}
+
+func (c *Config) issueKey(repo string, number int) string {
+	r, ok := c.repo(repo)
+	if !ok || r.IssueKey == "" {
+		return ""
+	}
+	return r.IssueKey + "-" + strconv.Itoa(number)
+}
+
+// issueRepoQualifiers is empty when no repo has issue_key; several repo: qualifiers match any of them.
+func (c *Config) issueRepoQualifiers() string {
+	var q []string
+	for _, r := range c.Repos {
+		if r.IssueKey != "" {
+			q = append(q, "repo:"+r.Name)
+		}
+	}
+	return strings.Join(q, " ")
+}
+
 func (c *Config) issueURL(key string) string {
+	if repo, number, ok := c.issueRepo(key); ok {
+		return "https://github.com/" + repo + "/issues/" + strconv.Itoa(number)
+	}
 	return c.Jira.BaseURL + "/browse/" + key
+}
+
+// Trackers are shown as the text of ticket links.
+const (
+	trackerJira  = "Jira"
+	trackerIssue = "Issue"
+)
+
+func (c *Config) tracker(key string) string {
+	if _, _, ok := c.issueRepo(key); ok {
+		return trackerIssue
+	}
+	return trackerJira
 }
 
 func normalizeSerial(s string) string {
@@ -384,6 +454,8 @@ func (c *Config) repo(name string) (RepoConfig, bool) {
 	}
 	return RepoConfig{}, false
 }
+
+var issueKeyRE = regexp.MustCompile(`^[A-Z][A-Z0-9]*$`)
 
 var ownerRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
 

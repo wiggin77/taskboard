@@ -32,7 +32,7 @@ label.check input{display:inline;width:auto;margin:0 .4rem 0 0;vertical-align:-2
 .row2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 .75rem;align-items:end}
 input::placeholder,textarea::placeholder{color:var(--faint)}
 .repo{--rail:oklch(var(--repo-l) var(--repo-c) 250);
-  display:grid;grid-template-columns:minmax(0,1fr) 12rem auto;grid-template-areas:"name plans remove" "path base .";gap:.5rem .6rem;
+  display:grid;grid-template-columns:minmax(0,1fr) 12rem auto;grid-template-areas:"name plans remove" "path base ." ". issue .";gap:.5rem .6rem;
   align-items:end;padding:.65rem .8rem .8rem;background:color-mix(in oklch,var(--rail) var(--repo-tint),var(--bg));
   border:1px solid color-mix(in oklch,var(--rail) 30%,var(--line));border-left:4px solid var(--rail);border-radius:8px}
 .repo+.repo{margin-top:.6rem}
@@ -44,6 +44,7 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
 .repo .repo-plans{grid-area:plans}
 .repo .repo-path{grid-area:path}
 .repo .repo-base{grid-area:base}
+.repo .repo-issue{grid-area:issue}
 .repo .remove{grid-area:remove;margin-bottom:2px}
 .repo:not(.removed) .remove:hover{border-color:color-mix(in srgb,var(--fail) 50%,var(--line));color:var(--fail)}
 .remove .undo,.removed .remove .trash{display:none}
@@ -82,7 +83,7 @@ dialog code{font:13px/1.45 ui-monospace,"JetBrains Mono","SF Mono",Menlo,monospa
 @media (max-width:40rem){
   .pair{grid-template-columns:minmax(0,1fr)}
   .row3,.row2{grid-template-columns:minmax(0,1fr)}
-  .repo{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name remove" "path path" "plans ." "base ."}
+  .repo{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name remove" "path path" "plans ." "base ." "issue ."}
 }
 </style>
 </head>
@@ -118,7 +119,7 @@ dialog code{font:13px/1.45 ui-monospace,"JetBrains Mono","SF Mono",Menlo,monospa
 
 <fieldset id="repos">
   <legend>Repos</legend>
-  <span class="hint">Your PRs in these repos, and PRs assigned to you there, become tasks; PRs elsewhere go under Other repos, limited by the organizations below. With a local checkout, the board also shows its worktrees and the plan files in each worktree's plans folder (default is 'plans'), with the ticket key anywhere in the file name, like MM-1234.md or 2026-10-07-MM-1234-sync.md.</span>
+  <span class="hint">Your PRs in these repos, and PRs assigned to you there, become tasks; PRs elsewhere go under Other repos, limited by the organizations below. With a local checkout, the board also shows its worktrees and the plan files in each worktree's plans folder (default is 'plans'), with the ticket key anywhere in the file name, like MM-1234.md or 2026-10-07-MM-1234-sync.md. Give a repo an issue key, like TB, to use its GitHub issues assigned to you as tickets: issue #42 becomes TB-42, used in branch, window and plan names like a Jira key, and a PR that closes it joins its row too.</span>
   {{range .Repos}}{{template "repo" .}}{{end}}
   <button class="icon add" type="button" id="add-repo" title="Add repo" aria-label="Add repo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>
   <label>Skip assigned PRs from<span class="hint">Comma separated GitHub logins, or app/name for apps. PRs these accounts open and assign to you, such as automated cherry-picks of your PRs, don't become tasks.</span>
@@ -431,7 +432,7 @@ form.addEventListener("submit", async e => {
     jira: { base_url: val("jira.base_url"), jql: val("jira.jql"), done_jql: val("jira.done_jql") },
     repos: [...repos.querySelectorAll(".repo:not(.removed)")].map(row => {
       const f = n => row.querySelector(`[data-field=${n}]`).value.trim();
-      return { name: f("name"), path: f("path"), plans_dir: f("plans_dir"), base_branch: f("base_branch") };
+      return { name: f("name"), path: f("path"), plans_dir: f("plans_dir"), base_branch: f("base_branch"), issue_key: f("issue_key") };
     }).filter(r => r.name || r.path),
   };
   const button = form.querySelector("[type=submit]");
@@ -469,6 +470,7 @@ form.addEventListener("submit", async e => {
   </button>
   <label class="repo-path">Local checkout<input data-field="path" placeholder="optional, e.g. ~/src/repo" value="{{$path}}" title="{{$path}}"></label>
   <label class="repo-base">Base branch<input data-field="base_branch" placeholder="origin/HEAD" value="{{.BaseBranch}}" title="{{.BaseBranch}}"></label>
+  <label class="repo-issue">Issue key<input data-field="issue_key" placeholder="Jira only" value="{{.IssueKey}}" title="Tickets are this repo's GitHub issues, as KEY-<number>"></label>
 </div>{{end}}
 
 {{define "org"}}<div class="repo org">

@@ -63,6 +63,7 @@ var stations = []string{"Ticket", "Plan", "Code", "Review", "Ready", "Merged", "
 type Task struct {
 	Key           string
 	Summary       string
+	Tracker       string
 	TicketURL     string
 	TicketStatus  string
 	TicketDone    bool
@@ -80,8 +81,13 @@ type Task struct {
 	Worktree      *Worktree
 }
 
-func (t Task) StageLabel() string { return stageInfo[t.Stage].label }
-func (t Task) Tone() string       { return stageInfo[t.Stage].tone }
+func (t Task) StageLabel() string {
+	if t.Stage == StageMergedTicketOpen && t.Tracker == trackerIssue {
+		return "Merged, close issue"
+	}
+	return stageInfo[t.Stage].label
+}
+func (t Task) Tone() string { return stageInfo[t.Stage].tone }
 
 // taskGroup leaves an epic with no work of its own out of the stage sections; it shows only under Epics.
 func taskGroup(t Task) string {
@@ -222,7 +228,7 @@ func buildTasks(cfg *Config, s sources, now time.Time) []Task {
 	get := func(key string) *Task {
 		t, ok := byKey[key]
 		if !ok {
-			t = &Task{Key: key, TicketURL: cfg.issueURL(key)}
+			t = &Task{Key: key, Tracker: cfg.tracker(key), TicketURL: cfg.issueURL(key)}
 			byKey[key] = t
 		}
 		return t
