@@ -226,6 +226,9 @@ a:hover{text-decoration:underline}
   {{with .PRs}}<ul class="tasks">
   {{range .}}{{template "prrow" (prRow . $)}}{{end}}
   </ul>{{end}}
+  {{with .Repos}}<ul class="tasks">
+  {{range .}}{{template "reporow" (repoRow . $)}}{{end}}
+  </ul>{{end}}
   {{if not .Epics}}</details>{{end}}
 </section>
 {{end}}
@@ -456,7 +459,7 @@ function startSession(button) {
   return action(button, "Could not start " + key, async () => {
     let r = await post(route(button, "start", key), { open: "terminal" });
     if (needsAnswer(r)) {
-      const data = await askNewBranch(key, r.body);
+      const data = await askStart(key, r.body);
       if (!data) return null;
       data.set("open", "terminal");
       r = await post(route(button, "start", key), data);
@@ -535,6 +538,32 @@ taskboardExtension.onInstalled(state => {
     </li>
 {{end}}
 
+{{define "reporow"}}{{$p := .Page}}{{$repo := .Name}}
+    <li class="task tone-idle">
+      <div class="title">
+        <p><span class="key">{{.Checkout}}</span>{{.Name}}</p>
+      </div>
+      <div class="where"></div>
+      <div class="links">
+        {{template "controls" (repoControls .RepoRow $p)}}
+      </div>
+    </li>
+    {{range .Windows}}
+    <li class="task tone-active{{if index $p.Highlighted .Name}} highlighted{{end}}" data-id="{{.Name}}">
+      {{if $p.CanAct}}{{template "highlightbutton" (index $p.Highlighted .Name)}}{{end}}
+      <div class="title">
+        <p><span class="key">{{.Name}}</span></p>
+      </div>
+      <div class="where">
+        <p class="stage">Session in {{$repo}}</p>
+      </div>
+      <div class="links">
+        {{template "controls" (repoWindowControls . $p)}}
+      </div>
+    </li>
+    {{end}}
+{{end}}
+
 {{define "marks"}}<svg class="ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><svg class="wait" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>{{end}}
 
 {{define "highlightbutton"}}<button class="mark" type="button" data-highlight aria-pressed="{{.}}" title="{{if .}}Remove highlight{{else}}Highlight{{end}}" aria-label="{{if .}}Remove highlight{{else}}Highlight{{end}}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg></button>{{end}}
@@ -546,7 +575,7 @@ taskboardExtension.onInstalled(state => {
         {{if .Stop}}<button class="icon stop" type="button" data-stop="{{.ID}}"{{with $c.Path}} data-path="{{.}}"{{end}} title="Stop session" aria-label="Stop session"><svg class="main" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>{{template "marks"}}</button>{{end}}
         {{else}}{{with .Start}}
         {{if $c.Native}}<button class="icon" type="button" data-start="{{$c.ID}}"{{with $c.Path}} data-path="{{.}}"{{end}} title="{{.}} in a terminal" aria-label="{{.}} in a terminal"><svg class="main" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>{{template "marks"}}</button>{{end}}
-        {{if $c.Web}}<a class="icon" href="/term/{{$c.ID}}?start=1" target="term-{{$c.ID}}" data-group="{{$c.Group}}" title="{{.}} in the browser" aria-label="{{.}} in the browser"><svg class="main" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/><path d="m10 7 5 3-5 3z"/></svg></a>{{end}}
+        {{if $c.Web}}<a class="icon" href="{{$c.WebStart}}" target="term-{{$c.ID}}" data-group="{{$c.Group}}" title="{{.}} in the browser" aria-label="{{.}} in the browser"><svg class="main" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/><path d="m10 7 5 3-5 3z"/></svg></a>{{end}}
         {{end}}{{end}}
         {{with .Clean}}<button class="icon clean" type="button" data-cleanup="{{$c.ID}}"{{with $c.Path}} data-path="{{.}}"{{end}} title="{{.}}" aria-label="Clean up"><svg class="main" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>{{template "marks"}}</button>{{end}}
 {{end}}{{end}}

@@ -735,13 +735,53 @@ func TestApproveEndpoint(t *testing.T) {
 
 func TestParseWindows(t *testing.T) {
 	cfg := testConfig(t)
-	out := []byte("tb-1a2b:0\tMM-1\t@0\t1\nwork:0\tMM-1\t@0\t\nwork:1\tnotes\t@1\t\nmine:1\tnotes\t@1\t\n")
+	out := []byte("tb-1a2b:0\tMM-1\t@0\t1\t\nwork:0\tMM-1\t@0\t\t\nwork:1\tnotes\t@1\t\t\nmine:1\tnotes\t@1\t\t\nwork:2\tmattermost-x\t@2\t\tmattermost/mattermost\n")
 	got := parseWindows(cfg, out)
-	if len(got) != 2 || got[0].Target != "work:0" || got[0].Key != "MM-1" || got[1].Target != "work:1" || got[1].Key != "" {
+	if len(got) != 3 || got[0].Target != "work:0" || got[0].Key != "MM-1" || got[1].Target != "work:1" || got[1].Key != "" || got[1].Repo != "" {
 		t.Errorf("windows = %+v; want each window once, from unmarked sessions", got)
 	}
-	if got := parseWindows(cfg, []byte("work:0\tnotes\t@0\t\nwork:1\tMM-2\t@1\t\n")); len(got) != 2 || got[1].Key != "MM-2" {
+	if len(got) == 3 && got[2].Repo != "mattermost/mattermost" {
+		t.Errorf("repo session window = %+v, want its repo from the marker", got[2])
+	}
+	if got := parseWindows(cfg, []byte("work:0\tnotes\t@0\t\t\nwork:1\tMM-2\t@1\t\t\n")); len(got) != 2 || got[1].Key != "MM-2" {
 		t.Errorf("the last window must not be dropped: %+v", got)
+	}
+}
+
+func TestRepoSession(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.WorktreeDir = "/wt"
+	r := RepoConfig{Name: "mattermost/mattermost", Path: "/src/mattermost"}
+	p, window, err := repoSession(cfg, r, "fix-flaky.test_2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := StartPlan{Mode: StartNew, Repo: r.Name, Path: "/wt/mattermost-fix-flaky.test_2", Branch: "fix-flaky.test_2"}
+	if !reflect.DeepEqual(p, want) || window != "mattermost-fix-flaky.test_2" {
+		t.Errorf("plan = %+v, window %q; want %+v, mattermost-fix-flaky.test_2", p, window, want)
+	}
+	for _, name := range []string{"", "-x", ".x", "a/b", "a b", "a:b", strings.Repeat("a", maxBranchLen+1), "mm-123-x", "pr12"} {
+		if _, _, err := repoSession(cfg, r, name); err == nil {
+			t.Errorf("repoSession(%q) should fail", name)
+		}
+	}
+}
+
+func TestRepoRows(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Repos = []RepoConfig{{Name: "o/b", Path: "/src/b"}, {Name: "o/remote"}, {Name: "o/a", Path: "/src/a"}}
+	windows := []Session{
+		{Name: "a-one", Repo: "o/a"},
+		{Name: "a-hand", Target: "work:1"},
+		{Name: "gone-x", Repo: "o/gone"},
+		{Name: "a-two", Repo: "O/A"},
+	}
+	got := repoRows(cfg, windows)
+	if len(got) != 2 || got[0].Name != "o/b" || got[0].Checkout != "b" || len(got[0].Windows) != 0 || got[1].Name != "o/a" {
+		t.Fatalf("rows = %+v; want the local repos in config order", got)
+	}
+	if len(got[1].Windows) != 2 || got[1].Windows[0].Name != "a-one" || got[1].Windows[1].Name != "a-two" {
+		t.Errorf("o/a windows = %+v; want only its marked windows", got[1].Windows)
 	}
 }
 
@@ -1382,6 +1422,11 @@ func TestSnapshotVersion(t *testing.T) {
 	if got := snapshotVersion(snap); got == v {
 		t.Error("version should change when a task changes")
 	}
+	v = snapshotVersion(snap)
+	snap.Repos = []RepoRow{{Name: "o/r", Windows: []Session{{Name: "r-x", Repo: "o/r"}}}}
+	if got := snapshotVersion(snap); got == v {
+		t.Error("version should change when a repo session opens")
+	}
 }
 
 func TestIndexShowsStaleSources(t *testing.T) {
@@ -1928,14 +1973,14 @@ func TestAttachReviews(t *testing.T) {
 func TestReviewCommand(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.AgentCommand, cfg.AgentResume = "claude {key}", ""
-	if got := reviewCommand(cfg, false); got != "claude " {
+	if got := keylessCommand(cfg, false); got != "claude " {
 		t.Errorf("start: %q", got)
 	}
-	if got := reviewCommand(cfg, true); got != "claude " {
+	if got := keylessCommand(cfg, true); got != "claude " {
 		t.Errorf("resume falls back to the agent command: %q", got)
 	}
 	cfg.AgentResume = "claude --continue"
-	if got := reviewCommand(cfg, true); got != "claude --continue" {
+	if got := keylessCommand(cfg, true); got != "claude --continue" {
 		t.Errorf("resume: %q", got)
 	}
 }
@@ -1976,6 +2021,86 @@ func TestControls(t *testing.T) {
 	}
 	if c := prControls(PRLink{Repo: "o/r", Number: 1, ReviewName: "r-pr1", Role: RoleRequested}, remote); c.Group != "o/r#1" {
 		t.Errorf("review of a PR without a ticket: %+v", c)
+	}
+	row := RepoRow{Name: "o/r", Checkout: "r"}
+	if c := repoControls(row, local); c.ID != "o/r" || c.Path != "/repo" || c.Start == "" || !c.Native || !c.Web || c.WebStart != "/repo/term/o/r" || c.Clean != "" {
+		t.Errorf("repo row, local browser: %+v", c)
+	}
+	if c := repoControls(row, remote); c.Native || !c.Web {
+		t.Errorf("repo row, remote browser gets only the browser terminal: %+v", c)
+	}
+	if c := repoControls(row, indexData{}); c.ID != "" {
+		t.Errorf("viewer gets no repo actions: %+v", c)
+	}
+	win := Session{Name: "r-x", Repo: "o/r"}
+	if c := repoWindowControls(win, local); c.ID != "r-x" || !c.Session || !c.Native || !c.Web || !c.Stop || c.Start != "" || c.Clean != "" {
+		t.Errorf("repo window, local browser: %+v", c)
+	}
+	if c := repoWindowControls(win, indexData{}); c.Native || c.Web || c.Stop {
+		t.Errorf("viewer gets no repo window actions: %+v", c)
+	}
+}
+
+func TestRepoEndpointGuards(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Repos = []RepoConfig{{Name: "o/local", Path: t.TempDir()}, {Name: "o/remote"}}
+	cfg.AttachCommand = []string{"false"}
+	board := NewBoard(cfg)
+	board.snap.Repos = []RepoRow{{Name: "o/local", Checkout: "local"}}
+	h := newServer(board, "")
+	do := func(method, path, remote string, header bool, form string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(form))
+		req.Host = "localhost"
+		req.RemoteAddr = remote
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if header {
+			req.Header.Set("X-Taskboard", "1")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	const local = "127.0.0.1:1234"
+	for _, c := range []struct {
+		method, path, remote string
+		header               bool
+		form                 string
+		want                 int
+	}{
+		{"POST", "/repo/start/o/local", local, false, "", http.StatusForbidden},
+		{"POST", "/repo/start/o/local", "192.0.2.1:1234", true, "", http.StatusForbidden},
+		{"POST", "/repo/start/o/remote", local, true, "", http.StatusNotFound},
+		{"POST", "/repo/start/o%2Flocal", local, true, "", http.StatusConflict},
+		{"POST", "/repo/start/o/local", local, true, "name=MM-1", http.StatusBadRequest},
+		{"POST", "/repo/stop/local-x", local, true, "", http.StatusNotFound},
+		{"POST", "/repo/attach/local-x", "192.0.2.1:1234", true, "", http.StatusForbidden},
+		{"POST", "/repo/attach/local-x", local, true, "", http.StatusNotFound},
+		{"GET", "/repo/term/o/local", "192.0.2.1:1234", false, "", http.StatusForbidden},
+		{"GET", "/repo/term/o/remote", local, false, "", http.StatusNotFound},
+		{"GET", "/repo/term/o/local", local, false, "", http.StatusOK},
+		{"GET", "/term/local-x", local, false, "", http.StatusNotFound},
+	} {
+		if got := do(c.method, c.path, c.remote, c.header, c.form).Code; got != c.want {
+			t.Errorf("%s %s from %s (header %v, %q): %d, want %d", c.method, c.path, c.remote, c.header, c.form, got, c.want)
+		}
+	}
+	rec := do("POST", "/repo/start/o/local", local, true, "")
+	var prompt map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &prompt); err != nil || prompt["mode"] != "repo" || prompt["repo"] != "o/local" || prompt["checkout"] != checkoutName(cfg.Repos[0]) || prompt["name"] == "" {
+		t.Errorf("start without a name = %s, %v; want a prompt with a suggested name", rec.Body, err)
+	}
+	board.snap.Repos[0].Windows = []Session{{Name: "local-x", Repo: "o/local", Target: "work:3"}}
+	if !boardIDs(board.snap)["local-x"] {
+		t.Error("an open repo window should be highlightable")
+	}
+	if got := do("GET", "/term/local-x", local, false, "").Code; got != http.StatusOK {
+		t.Errorf("GET /term/local-x for an open repo window: %d, want 200", got)
+	}
+	body := do("GET", "/", local, false, "").Body.String()
+	for _, want := range []string{`id="repo-sessions"`, `data-start="o/local" data-path="/repo"`, `href="/repo/term/o/local"`, `data-id="local-x"`, `data-stop="local-x" data-path="/repo"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("board lacks %q", want)
+		}
 	}
 }
 

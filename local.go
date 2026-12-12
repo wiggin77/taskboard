@@ -48,6 +48,8 @@ type Session struct {
 	Key    string
 	Target string
 	Name   string
+	// Repo is set on windows taskboard opened as repo sessions.
+	Repo string
 }
 
 // commandWaitDelay bounds how long Output waits for a command's pipes once it exits or its context ends, so a child that
@@ -204,7 +206,7 @@ func approvePlan(content []byte) []byte {
 // listWindows returns every tmux window once, skipping the linked sessions taskboard attaches through;
 // Key is set only for windows named after a ticket.
 func listWindows(ctx context.Context, cfg *Config) []Session {
-	out, err := runCmd(ctx, "", "tmux", "list-windows", "-a", "-F", "#{session_name}:#{window_index}\t#{window_name}\t#{window_id}\t#{"+linkedMark+"}")
+	out, err := runCmd(ctx, "", "tmux", "list-windows", "-a", "-F", "#{session_name}:#{window_index}\t#{window_name}\t#{window_id}\t#{"+linkedMark+"}\t#{"+repoMark+"}")
 	if err != nil {
 		// tmux exits non-zero when no server is running, which just means no sessions.
 		return nil
@@ -215,10 +217,10 @@ func listWindows(ctx context.Context, cfg *Config) []Session {
 func parseWindows(cfg *Config, out []byte) []Session {
 	var windows []Session
 	seen := map[string]bool{}
-	// Only newlines are trimmed: the last field is empty for unmarked sessions, and TrimSpace would eat its tab.
+	// Only newlines are trimmed: the last field is empty for unmarked windows, and TrimSpace would eat its tab.
 	for line := range strings.SplitSeq(strings.TrimRight(string(out), "\r\n"), "\n") {
 		f := strings.Split(line, "\t")
-		if len(f) != 4 || f[3] != "" || seen[f[2]] {
+		if len(f) != 5 || f[3] != "" || seen[f[2]] {
 			continue
 		}
 		seen[f[2]] = true
@@ -226,6 +228,7 @@ func parseWindows(cfg *Config, out []byte) []Session {
 			Key:    cfg.findKey(f[1]),
 			Target: f[0],
 			Name:   f[1],
+			Repo:   f[4],
 		})
 	}
 	return windows
