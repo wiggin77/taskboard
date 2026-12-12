@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-type JiraIssue struct {
+type Ticket struct {
 	Key           string
 	Summary       string
 	Status        string
@@ -51,9 +51,9 @@ type jiraIssueJSON struct {
 	} `json:"fields"`
 }
 
-func (j jiraIssueJSON) issue() JiraIssue {
+func (j jiraIssueJSON) issue() Ticket {
 	updated, _ := time.Parse(jiraTimeLayout, j.Fields.Updated)
-	is := JiraIssue{
+	is := Ticket{
 		Key:     j.Key,
 		Summary: j.Fields.Summary,
 		Status:  j.Fields.Status.Name,
@@ -74,7 +74,7 @@ func (j jiraIssueJSON) issue() JiraIssue {
 const jiraTimeLayout = "2006-01-02T15:04:05.000-0700"
 
 // acli rejects parent as a search field, so parents come from jiraGet.
-func jiraSearch(ctx context.Context, jql string) ([]JiraIssue, error) {
+func jiraSearch(ctx context.Context, jql string) ([]Ticket, error) {
 	out, err := runCmd(ctx, "", "acli", "jira", "workitem", "search",
 		"--jql", jql, "--fields", "key,summary,status,issuetype", "--paginate", "--json")
 	if err != nil {
@@ -83,7 +83,7 @@ func jiraSearch(ctx context.Context, jql string) ([]JiraIssue, error) {
 	return decodeIssues(out)
 }
 
-func jiraChildren(ctx context.Context, epic string) ([]JiraIssue, error) {
+func jiraChildren(ctx context.Context, epic string) ([]Ticket, error) {
 	out, err := runCmd(ctx, "", "acli", "jira", "workitem", "search",
 		"--jql", "parent = "+epic+" ORDER BY updated DESC", "--fields", "key,summary,status,issuetype,assignee", "--paginate", "--json")
 	if err != nil {
@@ -92,12 +92,12 @@ func jiraChildren(ctx context.Context, epic string) ([]JiraIssue, error) {
 	return decodeIssues(out)
 }
 
-func decodeIssues(out []byte) ([]JiraIssue, error) {
+func decodeIssues(out []byte) ([]Ticket, error) {
 	var raw []jiraIssueJSON
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return nil, err
 	}
-	issues := make([]JiraIssue, len(raw))
+	issues := make([]Ticket, len(raw))
 	for i, r := range raw {
 		issues[i] = r.issue()
 	}
@@ -105,18 +105,18 @@ func decodeIssues(out []byte) ([]JiraIssue, error) {
 }
 
 // jiraGet returns ok=false when the issue does not exist or is not visible to the user.
-func jiraGet(ctx context.Context, key string) (JiraIssue, bool, error) {
+func jiraGet(ctx context.Context, key string) (Ticket, bool, error) {
 	out, err := runCmd(ctx, "", "acli", "jira", "workitem", "view", key,
 		"--fields", "summary,status,updated,issuetype,parent,assignee", "--json")
 	if err != nil {
 		if isNotFound(err) {
-			return JiraIssue{}, false, nil
+			return Ticket{}, false, nil
 		}
-		return JiraIssue{}, false, err
+		return Ticket{}, false, err
 	}
 	var raw jiraIssueJSON
 	if err := json.Unmarshal(out, &raw); err != nil {
-		return JiraIssue{}, false, err
+		return Ticket{}, false, err
 	}
 	return raw.issue(), true, nil
 }

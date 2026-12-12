@@ -30,13 +30,13 @@ type Snapshot struct {
 type Board struct {
 	cfg atomic.Pointer[Config]
 
-	doneIssues    map[string]JiraIssue
+	doneIssues    map[string]Ticket
 	missingIssues map[string]bool
-	unlistedOpen  map[string]JiraIssue
+	unlistedOpen  map[string]Ticket
 	cachesReset   time.Time
 
 	jiraDetails  map[string]jiraDetail
-	children     map[string][]JiraIssue
+	children     map[string][]Ticket
 	retryViews   map[string]bool
 	retryEpics   map[string]bool
 	updatedCheck time.Time
@@ -67,11 +67,11 @@ const (
 
 func NewBoard(cfg *Config) *Board {
 	b := &Board{
-		doneIssues:    map[string]JiraIssue{},
+		doneIssues:    map[string]Ticket{},
 		missingIssues: map[string]bool{},
-		unlistedOpen:  map[string]JiraIssue{},
+		unlistedOpen:  map[string]Ticket{},
 		jiraDetails:   map[string]jiraDetail{},
-		children:      map[string][]JiraIssue{},
+		children:      map[string][]Ticket{},
 		retryViews:    map[string]bool{},
 		retryEpics:    map[string]bool{},
 		cachesReset:   time.Now(),
@@ -235,10 +235,10 @@ func (b *Board) waitForRefresh(ctx context.Context) bool {
 // session action can rebuild the board on top of it without waiting for another refresh.
 type fetched struct {
 	cfg      *Config
-	issues   map[string]JiraIssue
+	issues   map[string]Ticket
 	resolved map[string]bool
 	missing  map[string]bool
-	children map[string][]JiraIssue
+	children map[string][]Ticket
 	jiraAt   time.Time
 	github   ghData
 	started  time.Time
@@ -275,8 +275,8 @@ func (b *Board) refresh(ctx context.Context) {
 	started := time.Now()
 	var (
 		wg       sync.WaitGroup
-		issues   []JiraIssue
-		resolved []JiraIssue
+		issues   []Ticket
+		resolved []Ticket
 		jiraErr  error
 		loc      localState
 		ghd      ghData
@@ -308,7 +308,7 @@ func (b *Board) refresh(ctx context.Context) {
 	now := time.Now()
 	r := &fetched{
 		cfg:      cfg,
-		issues:   map[string]JiraIssue{},
+		issues:   map[string]Ticket{},
 		resolved: map[string]bool{},
 		jiraAt:   now,
 		github:   ghd,
@@ -325,7 +325,7 @@ func (b *Board) refresh(ctx context.Context) {
 	if jiraErr != nil {
 		r.issues, r.resolved, r.jiraAt = maps.Clone(prev.issues), maps.Clone(prev.resolved), prev.jiraAt
 		if r.issues == nil {
-			r.issues, r.resolved = map[string]JiraIssue{}, map[string]bool{}
+			r.issues, r.resolved = map[string]Ticket{}, map[string]bool{}
 		}
 		r.errs = append(r.errs, "Jira search: "+jiraErr.Error())
 	}
@@ -466,7 +466,7 @@ func (b *Board) compose(ctx context.Context, r *fetched, loc *localState, gen ui
 }
 
 // searchUnlisted returns the keys it didn't get back, such as moved or deleted issues, so they can be viewed one by one.
-func (b *Board) searchUnlisted(ctx context.Context, issues map[string]JiraIssue, keys []string) []string {
+func (b *Board) searchUnlisted(ctx context.Context, issues map[string]Ticket, keys []string) []string {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -474,7 +474,7 @@ func (b *Board) searchUnlisted(ctx context.Context, issues map[string]JiraIssue,
 	if err != nil {
 		return keys
 	}
-	got := map[string]JiraIssue{}
+	got := map[string]Ticket{}
 	for _, is := range found {
 		got[is.Key] = is
 	}
@@ -487,7 +487,7 @@ func (b *Board) searchUnlisted(ctx context.Context, issues map[string]JiraIssue,
 	})
 }
 
-func (b *Board) keepUnlisted(issues map[string]JiraIssue, key string, is JiraIssue) {
+func (b *Board) keepUnlisted(issues map[string]Ticket, key string, is Ticket) {
 	issues[key] = is
 	if is.Done {
 		b.doneIssues[key] = is
@@ -548,7 +548,7 @@ type jiraDetail struct {
 	ParentSummary string
 }
 
-func detailOf(is JiraIssue) jiraDetail {
+func detailOf(is Ticket) jiraDetail {
 	return jiraDetail{Updated: is.Updated, Parent: is.Parent, ParentSummary: is.ParentSummary}
 }
 
@@ -556,7 +556,7 @@ const fullCheckEvery = time.Hour
 
 // acli search cannot return the updated or parent fields, so they come from one view per issue. Deleted issues
 // never show up in the search for changes, so with full every open epic's children are searched again.
-func (b *Board) updateJira(ctx context.Context, issues, prevIssues map[string]JiraIssue, recheck, view []string, full bool) (map[string][]JiraIssue, []string) {
+func (b *Board) updateJira(ctx context.Context, issues, prevIssues map[string]Ticket, recheck, view []string, full bool) (map[string][]Ticket, []string) {
 	checked := time.Now()
 	if b.updatedCheck.IsZero() {
 		b.updatedCheck = checked
@@ -606,7 +606,7 @@ func (b *Board) updateJira(ctx context.Context, issues, prevIssues map[string]Ji
 	maps.Copy(lookup, changed)
 
 	keys := slices.Sorted(maps.Keys(lookup))
-	got := make([]JiraIssue, len(keys))
+	got := make([]Ticket, len(keys))
 	ok := make([]bool, len(keys))
 	getErrs := make([]error, len(keys))
 	sem := make(chan struct{}, 8)
@@ -711,14 +711,14 @@ func changedJQL(keys, epics []string, mins int) string {
 
 // moveChild puts a changed issue first under the epic it now belongs to, as the most recently updated. It
 // never changes a list in place, since earlier refreshes' data shares them.
-func moveChild(children map[string][]JiraIssue, key string, is JiraIssue, found bool) {
+func moveChild(children map[string][]Ticket, key string, is Ticket, found bool) {
 	for epic, kids := range children {
-		if i := slices.IndexFunc(kids, func(c JiraIssue) bool { return c.Key == key }); i >= 0 {
+		if i := slices.IndexFunc(kids, func(c Ticket) bool { return c.Key == key }); i >= 0 {
 			children[epic] = slices.Delete(slices.Clone(kids), i, i+1)
 		}
 	}
 	if kids, cached := children[is.Parent]; found && cached {
-		children[is.Parent] = slices.Concat([]JiraIssue{is}, kids)
+		children[is.Parent] = slices.Concat([]Ticket{is}, kids)
 	}
 }
 
@@ -730,7 +730,7 @@ func setOf(keys []string) map[string]bool {
 	return set
 }
 
-func (b *Board) applyJiraDetails(issues map[string]JiraIssue) {
+func (b *Board) applyJiraDetails(issues map[string]Ticket) {
 	for key, is := range issues {
 		d, ok := b.jiraDetails[key]
 		if !ok || !is.Updated.IsZero() {
@@ -741,8 +741,8 @@ func (b *Board) applyJiraDetails(issues map[string]JiraIssue) {
 	}
 }
 
-func epicChildren(ctx context.Context, epics []string) (map[string][]JiraIssue, []string) {
-	found := make([][]JiraIssue, len(epics))
+func epicChildren(ctx context.Context, epics []string) (map[string][]Ticket, []string) {
+	found := make([][]Ticket, len(epics))
 	errs := make([]error, len(epics))
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
@@ -754,7 +754,7 @@ func epicChildren(ctx context.Context, epics []string) (map[string][]JiraIssue, 
 		})
 	}
 	wg.Wait()
-	children := map[string][]JiraIssue{}
+	children := map[string][]Ticket{}
 	var msgs []string
 	for i, key := range epics {
 		if errs[i] != nil {

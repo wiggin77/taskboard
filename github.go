@@ -224,7 +224,7 @@ type PRLink struct {
 	State     string
 	UpdatedAt time.Time
 	Key       string
-	JiraURL   string
+	TicketURL string
 
 	ReviewName string
 	Review     *Review
@@ -234,7 +234,7 @@ type PRLink struct {
 func (p *PRLink) setKey(cfg *Config, n ghPRNode) {
 	p.Key = cmp.Or(n.key(cfg), cfg.findKey(n.Body))
 	if p.Key != "" {
-		p.JiraURL = cfg.issueURL(p.Key)
+		p.TicketURL = cfg.issueURL(p.Key)
 	}
 }
 

@@ -111,17 +111,17 @@ func TestStageFor(t *testing.T) {
 		{"your review requested, ci failing", Task{PR: &PR{State: "OPEN", CI: CIFailing, ReviewRequested: true}}, StageCIFailing},
 		{"assigned, changes requested", Task{PR: &PR{State: "OPEN", Review: "CHANGES_REQUESTED", CI: CIPassing, Assigned: true}}, StageAwaitingChanges},
 		{"assigned, changes requested, review re-requested", Task{PR: &PR{State: "OPEN", Review: "CHANGES_REQUESTED", CI: CIPassing, Assigned: true, ReviewRequested: true}}, StageReviewRequested},
-		{"merged, jira open", Task{PR: &PR{State: "MERGED"}}, StageMergedJiraPending},
-		{"merged, jira done", Task{PR: &PR{State: "MERGED"}, JiraDone: true}, StageDone},
-		{"merged, jira not found", Task{PR: &PR{State: "MERGED"}, JiraMissing: true}, StageDone},
+		{"merged, jira open", Task{PR: &PR{State: "MERGED"}}, StageMergedTicketOpen},
+		{"merged, jira done", Task{PR: &PR{State: "MERGED"}, TicketDone: true}, StageDone},
+		{"merged, jira not found", Task{PR: &PR{State: "MERGED"}, TicketMissing: true}, StageDone},
 		{"merged, no ticket", Task{PR: &PR{State: "MERGED"}, NoTicket: true}, StageDone},
-		{"merged, leftover worktree", Task{PR: &PR{State: "MERGED"}, JiraDone: true, Worktree: &Worktree{}}, StageCleanup},
-		{"done ticket, open session", Task{JiraDone: true, Session: &Session{}}, StageCleanup},
-		{"done ticket, main checkout on its branch", Task{JiraDone: true, Worktree: &Worktree{Main: true}}, StageDone},
-		{"done ticket, main checkout and open session", Task{JiraDone: true, Worktree: &Worktree{Main: true}, Session: &Session{}}, StageCleanup},
-		{"merged, jira open, leftover worktree", Task{PR: &PR{State: "MERGED"}, Worktree: &Worktree{}}, StageMergedJiraPending},
-		{"open PR, jira not found", Task{PR: &PR{State: "OPEN"}, JiraMissing: true}, StageInReview},
-		{"open PR beats done ticket", Task{PR: &PR{State: "OPEN"}, JiraDone: true}, StageInReview},
+		{"merged, leftover worktree", Task{PR: &PR{State: "MERGED"}, TicketDone: true, Worktree: &Worktree{}}, StageCleanup},
+		{"done ticket, open session", Task{TicketDone: true, Session: &Session{}}, StageCleanup},
+		{"done ticket, main checkout on its branch", Task{TicketDone: true, Worktree: &Worktree{Main: true}}, StageDone},
+		{"done ticket, main checkout and open session", Task{TicketDone: true, Worktree: &Worktree{Main: true}, Session: &Session{}}, StageCleanup},
+		{"merged, jira open, leftover worktree", Task{PR: &PR{State: "MERGED"}, Worktree: &Worktree{}}, StageMergedTicketOpen},
+		{"open PR, jira not found", Task{PR: &PR{State: "OPEN"}, TicketMissing: true}, StageInReview},
+		{"open PR beats done ticket", Task{PR: &PR{State: "OPEN"}, TicketDone: true}, StageInReview},
 	}
 	for _, c := range cases {
 		if got := stageFor(&c.task); got != c.want {
@@ -134,7 +134,7 @@ func TestBuildTasks(t *testing.T) {
 	cfg := testConfig(t)
 	now := time.Now()
 	tasks := buildTasks(cfg, sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Summary: "Ticket one", Status: "In Progress"},
 			"MM-2": {Key: "MM-2", Summary: "Ticket two", Status: "To Do"},
 		},
@@ -181,7 +181,7 @@ func TestBuildTasks(t *testing.T) {
 func TestAssignedPRs(t *testing.T) {
 	now := time.Now()
 	tasks := buildTasks(testConfig(t), sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Summary: "Part 2 delegated", Status: "In Progress"},
 			"MM-2": {Key: "MM-2", Summary: "Delegated", Status: "In Progress"},
 			"MM-3": {Key: "MM-3", Summary: "Both open", Status: "In Progress"},
@@ -551,7 +551,7 @@ func TestViewPRs(t *testing.T) {
 		t.Errorf("query %s vars %v", gotQuery, gotVars)
 	}
 	v, ok := views["u5"]
-	if len(views) != 1 || !ok || v.State != "MERGED" || v.Author != "someone" || v.Key != "MM-8" || v.JiraURL != "https://example.atlassian.net/browse/MM-8" || v.URL != "https://github.com/mattermost/mattermost/pull/5" {
+	if len(views) != 1 || !ok || v.State != "MERGED" || v.Author != "someone" || v.Key != "MM-8" || v.TicketURL != "https://example.atlassian.net/browse/MM-8" || v.URL != "https://github.com/mattermost/mattermost/pull/5" {
 		t.Errorf("views = %+v", views)
 	}
 }
@@ -784,7 +784,7 @@ func TestDecodeIssues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []JiraIssue{
+	want := []Ticket{
 		{Key: "MM-71003", Summary: "Plugin fix", Status: "Closed", Done: true},
 		{Key: "MM-2", Summary: "Other", Status: "In Progress"},
 	}
@@ -840,11 +840,11 @@ func TestMergePRLinks(t *testing.T) {
 			t.Errorf("reviews[%d].Key = %q, want %q", i, reviews[i].Key, key)
 		}
 	}
-	if want := cfg.issueURL("MM-10"); reviews[0].JiraURL != want {
-		t.Errorf("reviews[0].JiraURL = %q, want %q", reviews[0].JiraURL, want)
+	if want := cfg.issueURL("MM-10"); reviews[0].TicketURL != want {
+		t.Errorf("reviews[0].TicketURL = %q, want %q", reviews[0].TicketURL, want)
 	}
-	if reviews[2].JiraURL != "" {
-		t.Errorf("reviews[2].JiraURL = %q, want none", reviews[2].JiraURL)
+	if reviews[2].TicketURL != "" {
+		t.Errorf("reviews[2].TicketURL = %q, want none", reviews[2].TicketURL)
 	}
 	check("others", others, []want{{2, RoleRequested}, {4, RoleAuthor}, {6, RoleReviewed}})
 }
@@ -876,8 +876,8 @@ func TestPRKeys(t *testing.T) {
 		if c.link != "" {
 			wantURL = cfg.issueURL(c.link)
 		}
-		if l.JiraURL != wantURL {
-			t.Errorf("%s: link JiraURL %q, want %q", c.name, l.JiraURL, wantURL)
+		if l.TicketURL != wantURL {
+			t.Errorf("%s: link TicketURL %q, want %q", c.name, l.TicketURL, wantURL)
 		}
 		if got := n.pr(cfg, "a/b").Key; got != c.task {
 			t.Errorf("%s: task PR key %q, want %q", c.name, got, c.task)
@@ -1113,7 +1113,7 @@ func TestTaskOrderNewestFirst(t *testing.T) {
 	now := time.Now()
 	ago := func(h int) time.Time { return now.Add(-time.Duration(h) * time.Hour) }
 	tasks := buildTasks(testConfig(t), sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Updated: ago(1)},
 			"MM-2": {Key: "MM-2", Updated: ago(48)},
 			"MM-3": {Key: "MM-3"},
@@ -1186,7 +1186,7 @@ func TestDoneWindow(t *testing.T) {
 	now := time.Now()
 	daysAgo := func(d int) time.Time { return now.AddDate(0, 0, -d) }
 	tasks := buildTasks(testConfig(t), sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Done: true, Updated: daysAgo(1)},
 			"MM-2": {Key: "MM-2", Done: true, Updated: daysAgo(1)},
 			"MM-3": {Key: "MM-3", Done: true, Updated: daysAgo(90)},
@@ -2719,7 +2719,7 @@ func TestDecodeEpicFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []JiraIssue{
+	want := []Ticket{
 		{Key: "MM-10", Summary: "Epic", Status: "Open", Epic: true},
 		{Key: "MM-11", Summary: "Story", Status: "Open", Parent: "MM-10", ParentSummary: "Epic", Assignee: "Jack"},
 		{Key: "MM-12", Summary: "Subtask", Status: "Open"},
@@ -2745,8 +2745,8 @@ func TestChangedJQL(t *testing.T) {
 }
 
 func TestMoveChild(t *testing.T) {
-	a := []JiraIssue{{Key: "MM-1"}, {Key: "MM-2"}}
-	children := map[string][]JiraIssue{"MM-10": a, "MM-20": {{Key: "MM-3"}}}
+	a := []Ticket{{Key: "MM-1"}, {Key: "MM-2"}}
+	children := map[string][]Ticket{"MM-10": a, "MM-20": {{Key: "MM-3"}}}
 	keys := func(epic string) []string {
 		var ks []string
 		for _, c := range children[epic] {
@@ -2755,7 +2755,7 @@ func TestMoveChild(t *testing.T) {
 		return ks
 	}
 
-	moveChild(children, "MM-2", JiraIssue{Key: "MM-2", Summary: "Renamed", Parent: "MM-10"}, true)
+	moveChild(children, "MM-2", Ticket{Key: "MM-2", Summary: "Renamed", Parent: "MM-10"}, true)
 	if got := keys("MM-10"); !slices.Equal(got, []string{"MM-2", "MM-1"}) || children["MM-10"][0].Summary != "Renamed" {
 		t.Errorf("changed in place: MM-10 = %v, want MM-2 first with its new summary", children["MM-10"])
 	}
@@ -2763,19 +2763,19 @@ func TestMoveChild(t *testing.T) {
 		t.Errorf("the old list was changed in place: %v", a)
 	}
 
-	moveChild(children, "MM-1", JiraIssue{Key: "MM-1", Parent: "MM-20"}, true)
+	moveChild(children, "MM-1", Ticket{Key: "MM-1", Parent: "MM-20"}, true)
 	if !slices.Equal(keys("MM-10"), []string{"MM-2"}) || !slices.Equal(keys("MM-20"), []string{"MM-1", "MM-3"}) {
 		t.Errorf("moved: %v", children)
 	}
 
-	moveChild(children, "MM-4", JiraIssue{Key: "MM-4", Parent: "MM-10"}, true)
-	moveChild(children, "MM-5", JiraIssue{Key: "MM-5", Parent: "MM-99"}, true)
+	moveChild(children, "MM-4", Ticket{Key: "MM-4", Parent: "MM-10"}, true)
+	moveChild(children, "MM-5", Ticket{Key: "MM-5", Parent: "MM-99"}, true)
 	if !slices.Equal(keys("MM-10"), []string{"MM-4", "MM-2"}) || len(children) != 2 {
 		t.Errorf("new child of a cached epic, then of an epic not cached: %v", children)
 	}
 
-	moveChild(children, "MM-3", JiraIssue{}, false)
-	moveChild(children, "MM-2", JiraIssue{Key: "MM-2"}, true)
+	moveChild(children, "MM-3", Ticket{}, false)
+	moveChild(children, "MM-2", Ticket{Key: "MM-2"}, true)
 	if !slices.Equal(keys("MM-20"), []string{"MM-1"}) || !slices.Equal(keys("MM-10"), []string{"MM-4"}) {
 		t.Errorf("deleted, then moved out of every epic: %v", children)
 	}
@@ -2783,7 +2783,7 @@ func TestMoveChild(t *testing.T) {
 
 func TestBuildTasksEpicFields(t *testing.T) {
 	cfg := testConfig(t)
-	tasks := buildTasks(cfg, sources{issues: map[string]JiraIssue{
+	tasks := buildTasks(cfg, sources{issues: map[string]Ticket{
 		"MM-10": {Key: "MM-10", Summary: "Epic", Epic: true},
 		"MM-11": {Key: "MM-11", Summary: "Story", Parent: "MM-10", ParentSummary: "Epic"},
 	}}, time.Now())
@@ -2803,7 +2803,7 @@ func TestBuildEpics(t *testing.T) {
 	cfg := testConfig(t)
 	now := time.Now()
 	tasks := buildTasks(cfg, sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-10": {Key: "MM-10", Summary: "Epic", Epic: true},
 			"MM-11": {Key: "MM-11", Summary: "Coding", Parent: "MM-10", Updated: now},
 			"MM-12": {Key: "MM-12", Summary: "Failing", Parent: "MM-10", Updated: now},
@@ -2814,7 +2814,7 @@ func TestBuildEpics(t *testing.T) {
 		prs:       []PR{{Key: "MM-12", State: "OPEN", CI: CIFailing}},
 		worktrees: []Worktree{{Key: "MM-11", Path: "/src/mm-MM-11"}},
 	}, now)
-	children := map[string][]JiraIssue{
+	children := map[string][]Ticket{
 		"MM-10": {
 			{Key: "MM-12", Summary: "Failing"},
 			{Key: "MM-30", Summary: "Done theirs", Status: "Closed", Done: true, Assignee: "Jack"},
@@ -2840,7 +2840,7 @@ func TestBuildEpics(t *testing.T) {
 	if c := g.Children[0]; !c.OnBoard || c.StageLabel != "CI failing" || c.Tone != "fail" {
 		t.Errorf("on-board child = %+v", c)
 	}
-	if c := g.Children[2]; c.OnBoard || c.Assignee != "Jack" || c.JiraURL != cfg.issueURL("MM-31") {
+	if c := g.Children[2]; c.OnBoard || c.Assignee != "Jack" || c.TicketURL != cfg.issueURL("MM-31") {
 		t.Errorf("off-board child = %+v", c)
 	}
 }
@@ -2852,7 +2852,7 @@ func TestTaskGroup(t *testing.T) {
 	}{
 		{Task{Key: "MM-1", Epic: true, Stage: StageTicket}, groupEpics},
 		{Task{Key: "MM-2", Epic: true, Stage: StageInReview, PR: &PR{}}, groupWaiting},
-		{Task{Key: "MM-3", Epic: true, Stage: StageDone, JiraDone: true}, groupDone},
+		{Task{Key: "MM-3", Epic: true, Stage: StageDone, TicketDone: true}, groupDone},
 		{Task{Key: "MM-4", Stage: StageTicket}, groupNotStarted},
 	}
 	for _, c := range cases {
@@ -2923,7 +2923,7 @@ func TestIndexEpics(t *testing.T) {
 	cfg := testConfig(t)
 	board := NewBoard(cfg)
 	tasks := buildTasks(cfg, sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-10": {Key: "MM-10", Summary: "Big epic", Epic: true},
 			"MM-11": {Key: "MM-11", Summary: "My story", Parent: "MM-10", ParentSummary: "Big epic"},
 			"MM-12": {Key: "MM-12", Summary: "Orphan story", Parent: "MM-99", ParentSummary: "Someone's epic"},
@@ -2931,7 +2931,7 @@ func TestIndexEpics(t *testing.T) {
 	}, time.Now())
 	board.snap = Snapshot{
 		Tasks:   tasks,
-		Epics:   buildEpics(cfg, tasks, map[string][]JiraIssue{"MM-10": {{Key: "MM-40", Summary: "Their story", Status: "Open", Assignee: "Jack"}}}),
+		Epics:   buildEpics(cfg, tasks, map[string][]Ticket{"MM-10": {{Key: "MM-40", Summary: "Their story", Status: "Open", Assignee: "Jack"}}}),
 		Updated: time.Now(),
 	}
 	h := newServer(board, "")
