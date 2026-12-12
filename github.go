@@ -228,6 +228,8 @@ type PRLink struct {
 
 	ReviewName string
 	Review     *Review
+	// NoCheckout is true when the repo has a configured folder that does not exist on disk.
+	NoCheckout bool
 }
 
 // A body can mention other tickets (a base branch, related work) before its own.
