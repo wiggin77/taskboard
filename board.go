@@ -20,6 +20,7 @@ type Snapshot struct {
 	Epics    []EpicGroup
 	Reviews  []PRLink
 	OtherPRs []PRLink
+	Repos    []RepoRow
 	Errors   []string
 	Notices  []string
 	AsOf     []string
@@ -178,6 +179,15 @@ func (b *Board) Review(name string) (PRLink, bool) {
 		return reviews[i], true
 	}
 	return PRLink{}, false
+}
+
+func (b *Board) RepoWindow(name string) (Session, bool) {
+	for _, r := range b.Snapshot().Repos {
+		if i := slices.IndexFunc(r.Windows, func(w Session) bool { return w.Name == name }); i >= 0 {
+			return r.Windows[i], true
+		}
+	}
+	return Session{}, false
 }
 
 func (b *Board) Run(ctx context.Context) {
@@ -457,7 +467,7 @@ func (b *Board) compose(ctx context.Context, r *fetched, loc *localState, gen ui
 		stale = append(stale, "Jira as of "+asOf(r.jiraAt, r.updated))
 	}
 	snap := Snapshot{Tasks: tasks, Epics: buildEpics(r.cfg, tasks, r.children), Reviews: append(reviews, leftovers...), OtherPRs: r.otherPRs,
-		Errors: errs, Notices: r.notices, AsOf: stale, Updated: r.updated}
+		Repos: repoRows(r.cfg, loc.windows), Errors: errs, Notices: r.notices, AsOf: stale, Updated: r.updated}
 	snap.Version = snapshotVersion(snap)
 	b.mu.Lock()
 	b.snap = snap
@@ -768,7 +778,7 @@ func epicChildren(ctx context.Context, epics []string) (map[string][]JiraIssue, 
 
 // The version leaves out Updated so a refresh that finds nothing new does not reload open pages.
 func snapshotVersion(snap Snapshot) string {
-	b, err := json.Marshal([]any{snap.Tasks, snap.Epics, snap.Reviews, snap.OtherPRs, snap.Errors, snap.Notices, snap.AsOf})
+	b, err := json.Marshal([]any{snap.Tasks, snap.Epics, snap.Reviews, snap.OtherPRs, snap.Repos, snap.Errors, snap.Notices, snap.AsOf})
 	if err != nil {
 		return snap.Updated.String()
 	}

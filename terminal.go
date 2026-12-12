@@ -35,7 +35,24 @@ func (s *server) termTarget(id string) (termData, bool) {
 	if l, ok := s.board.Review(id); ok {
 		return termData{ID: id, Title: l.Title, StartURL: "/review/start/" + id}, true
 	}
+	if w, ok := s.board.RepoWindow(id); ok {
+		return termData{ID: id, Title: w.Repo}, true
+	}
 	return termData{}, false
+}
+
+// repoTermPage starts a new repo session from the browser terminal, which asks for its name.
+func (s *server) repoTermPage(w http.ResponseWriter, r *http.Request) {
+	if s.accessOf(r) < remote {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	repo, ok := s.board.Config().repo(r.PathValue("repo"))
+	if !ok || repo.Path == "" {
+		http.NotFound(w, r)
+		return
+	}
+	render(w, r, "term.html", termData{Title: repo.Name, StartURL: "/repo/start/" + repo.Name, Start: true})
 }
 
 func (s *server) termPage(w http.ResponseWriter, r *http.Request) {

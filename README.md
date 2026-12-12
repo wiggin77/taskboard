@@ -111,6 +111,10 @@ On a phone, the board uses larger buttons. On a phone or tablet, while the on-sc
 
 PRs in the Reviews section get the same buttons when their repo has a local checkout. **Start review** checks the PR out on a `review/<N>` branch in a worktree named `<repo>-pr<N>` and starts `agent_command` there without a prompt, so you choose how to review. `git pull` picks up the author's new commits, and `git push` updates the PR when you're allowed to. **Clean up** removes the worktree and branch, keeping the branch if you have unpushed commits. A review whose PR has merged, closed or stopped requesting you stays in the section until you clean it up.
 
+### Repo sessions
+
+For work without a ticket, the Repo sessions section lists each repo with a local checkout. Its start buttons ask for a short name (letters, digits, `.`, `_` and `-`), create a worktree `<folder>-<name>` on a new branch `<name>` from the repo's base branch, and start `agent_command` there without a prompt. Names containing a ticket key are refused; start those from the ticket's row so the board joins them. Each window opened this way is listed under its repo with **Open** and **Stop** buttons until it closes. The board doesn't track the worktree itself, so remove it with `git worktree remove` when you're done. If the branch later gets a PR, it shows up like any other PR without a ticket.
+
 ## Remote access
 
 To use the board from another machine or your phone, such as a Mac browser with taskboard running on a Linux box, turn on the HTTPS listener. It gives browsers with a client certificate that taskboard issued everything except native terminals, which would open on the taskboard machine. Browsers without one can only pair.
