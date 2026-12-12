@@ -111,17 +111,17 @@ func TestStageFor(t *testing.T) {
 		{"your review requested, ci failing", Task{PR: &PR{State: "OPEN", CI: CIFailing, ReviewRequested: true}}, StageCIFailing},
 		{"assigned, changes requested", Task{PR: &PR{State: "OPEN", Review: "CHANGES_REQUESTED", CI: CIPassing, Assigned: true}}, StageAwaitingChanges},
 		{"assigned, changes requested, review re-requested", Task{PR: &PR{State: "OPEN", Review: "CHANGES_REQUESTED", CI: CIPassing, Assigned: true, ReviewRequested: true}}, StageReviewRequested},
-		{"merged, jira open", Task{PR: &PR{State: "MERGED"}}, StageMergedJiraPending},
-		{"merged, jira done", Task{PR: &PR{State: "MERGED"}, JiraDone: true}, StageDone},
-		{"merged, jira not found", Task{PR: &PR{State: "MERGED"}, JiraMissing: true}, StageDone},
+		{"merged, jira open", Task{PR: &PR{State: "MERGED"}}, StageMergedTicketOpen},
+		{"merged, jira done", Task{PR: &PR{State: "MERGED"}, TicketDone: true}, StageDone},
+		{"merged, jira not found", Task{PR: &PR{State: "MERGED"}, TicketMissing: true}, StageDone},
 		{"merged, no ticket", Task{PR: &PR{State: "MERGED"}, NoTicket: true}, StageDone},
-		{"merged, leftover worktree", Task{PR: &PR{State: "MERGED"}, JiraDone: true, Worktree: &Worktree{}}, StageCleanup},
-		{"done ticket, open session", Task{JiraDone: true, Session: &Session{}}, StageCleanup},
-		{"done ticket, main checkout on its branch", Task{JiraDone: true, Worktree: &Worktree{Main: true}}, StageDone},
-		{"done ticket, main checkout and open session", Task{JiraDone: true, Worktree: &Worktree{Main: true}, Session: &Session{}}, StageCleanup},
-		{"merged, jira open, leftover worktree", Task{PR: &PR{State: "MERGED"}, Worktree: &Worktree{}}, StageMergedJiraPending},
-		{"open PR, jira not found", Task{PR: &PR{State: "OPEN"}, JiraMissing: true}, StageInReview},
-		{"open PR beats done ticket", Task{PR: &PR{State: "OPEN"}, JiraDone: true}, StageInReview},
+		{"merged, leftover worktree", Task{PR: &PR{State: "MERGED"}, TicketDone: true, Worktree: &Worktree{}}, StageCleanup},
+		{"done ticket, open session", Task{TicketDone: true, Session: &Session{}}, StageCleanup},
+		{"done ticket, main checkout on its branch", Task{TicketDone: true, Worktree: &Worktree{Main: true}}, StageDone},
+		{"done ticket, main checkout and open session", Task{TicketDone: true, Worktree: &Worktree{Main: true}, Session: &Session{}}, StageCleanup},
+		{"merged, jira open, leftover worktree", Task{PR: &PR{State: "MERGED"}, Worktree: &Worktree{}}, StageMergedTicketOpen},
+		{"open PR, jira not found", Task{PR: &PR{State: "OPEN"}, TicketMissing: true}, StageInReview},
+		{"open PR beats done ticket", Task{PR: &PR{State: "OPEN"}, TicketDone: true}, StageInReview},
 	}
 	for _, c := range cases {
 		if got := stageFor(&c.task); got != c.want {
@@ -134,7 +134,7 @@ func TestBuildTasks(t *testing.T) {
 	cfg := testConfig(t)
 	now := time.Now()
 	tasks := buildTasks(cfg, sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Summary: "Ticket one", Status: "In Progress"},
 			"MM-2": {Key: "MM-2", Summary: "Ticket two", Status: "To Do"},
 		},
@@ -181,7 +181,7 @@ func TestBuildTasks(t *testing.T) {
 func TestAssignedPRs(t *testing.T) {
 	now := time.Now()
 	tasks := buildTasks(testConfig(t), sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Summary: "Part 2 delegated", Status: "In Progress"},
 			"MM-2": {Key: "MM-2", Summary: "Delegated", Status: "In Progress"},
 			"MM-3": {Key: "MM-3", Summary: "Both open", Status: "In Progress"},
@@ -540,18 +540,19 @@ func TestViewPRs(t *testing.T) {
 		return []byte(`{"data": {"v0": {"pullRequest": {"title": "MM-9 Fix", "url": "https://github.com/mattermost/mattermost/pull/5",
 			"headRefName": "MM-8-fix", "body": "Follows MM-7", "state": "MERGED", "author": {"login": "someone"}}}, "v1": null}, "errors": [{"message": "Could not resolve to a Repository"}]}`), fmt.Errorf("gh: exit status 1")
 	}
-	views, gone, err := viewPRs(context.Background(), post, testConfig(t), links)
+	found, err := viewGitHub(context.Background(), post, testConfig(t), links, nil)
+	views, gone := found.prs, found.gonePRs
 	if err == nil {
 		t.Error("want the failed lookup reported")
 	}
 	if len(gone) != 1 || !gone["u6"] {
 		t.Errorf("gone = %v, want the PR GitHub couldn't resolve", gone)
 	}
-	if !strings.Contains(gotQuery, "pullRequest(number: 5)") || !strings.Contains(gotQuery, "headRefName") || gotVars["o1"] != "mattermost" || gotVars["n1"] != "gone" {
+	if !strings.Contains(gotQuery, "pullRequest(number: 5)") || !strings.Contains(gotQuery, "headRefName") || gotVars["ov1"] != "mattermost" || gotVars["nv1"] != "gone" {
 		t.Errorf("query %s vars %v", gotQuery, gotVars)
 	}
 	v, ok := views["u5"]
-	if len(views) != 1 || !ok || v.State != "MERGED" || v.Author != "someone" || v.Key != "MM-8" || v.JiraURL != "https://example.atlassian.net/browse/MM-8" || v.URL != "https://github.com/mattermost/mattermost/pull/5" {
+	if len(views) != 1 || !ok || v.State != "MERGED" || v.Author != "someone" || v.Key != "MM-8" || v.TicketURL != "https://example.atlassian.net/browse/MM-8" || v.URL != "https://github.com/mattermost/mattermost/pull/5" {
 		t.Errorf("views = %+v", views)
 	}
 }
@@ -784,7 +785,7 @@ func TestDecodeIssues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []JiraIssue{
+	want := []Ticket{
 		{Key: "MM-71003", Summary: "Plugin fix", Status: "Closed", Done: true},
 		{Key: "MM-2", Summary: "Other", Status: "In Progress"},
 	}
@@ -840,11 +841,11 @@ func TestMergePRLinks(t *testing.T) {
 			t.Errorf("reviews[%d].Key = %q, want %q", i, reviews[i].Key, key)
 		}
 	}
-	if want := cfg.issueURL("MM-10"); reviews[0].JiraURL != want {
-		t.Errorf("reviews[0].JiraURL = %q, want %q", reviews[0].JiraURL, want)
+	if want := cfg.issueURL("MM-10"); reviews[0].TicketURL != want {
+		t.Errorf("reviews[0].TicketURL = %q, want %q", reviews[0].TicketURL, want)
 	}
-	if reviews[2].JiraURL != "" {
-		t.Errorf("reviews[2].JiraURL = %q, want none", reviews[2].JiraURL)
+	if reviews[2].TicketURL != "" {
+		t.Errorf("reviews[2].TicketURL = %q, want none", reviews[2].TicketURL)
 	}
 	check("others", others, []want{{2, RoleRequested}, {4, RoleAuthor}, {6, RoleReviewed}})
 }
@@ -876,8 +877,8 @@ func TestPRKeys(t *testing.T) {
 		if c.link != "" {
 			wantURL = cfg.issueURL(c.link)
 		}
-		if l.JiraURL != wantURL {
-			t.Errorf("%s: link JiraURL %q, want %q", c.name, l.JiraURL, wantURL)
+		if l.TicketURL != wantURL {
+			t.Errorf("%s: link TicketURL %q, want %q", c.name, l.TicketURL, wantURL)
 		}
 		if got := n.pr(cfg, "a/b").Key; got != c.task {
 			t.Errorf("%s: task PR key %q, want %q", c.name, got, c.task)
@@ -887,6 +888,9 @@ func TestPRKeys(t *testing.T) {
 
 func TestPRFragmentsFetchKeyFields(t *testing.T) {
 	for kind, f := range prFragments {
+		if prKind(kind) == issueKind {
+			continue
+		}
 		fields := strings.Fields(f.fields)
 		for _, want := range []string{"headRefName", "title"} {
 			if !slices.Contains(fields, want) {
@@ -1113,7 +1117,7 @@ func TestTaskOrderNewestFirst(t *testing.T) {
 	now := time.Now()
 	ago := func(h int) time.Time { return now.Add(-time.Duration(h) * time.Hour) }
 	tasks := buildTasks(testConfig(t), sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Updated: ago(1)},
 			"MM-2": {Key: "MM-2", Updated: ago(48)},
 			"MM-3": {Key: "MM-3"},
@@ -1186,7 +1190,7 @@ func TestDoneWindow(t *testing.T) {
 	now := time.Now()
 	daysAgo := func(d int) time.Time { return now.AddDate(0, 0, -d) }
 	tasks := buildTasks(testConfig(t), sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Done: true, Updated: daysAgo(1)},
 			"MM-2": {Key: "MM-2", Done: true, Updated: daysAgo(1)},
 			"MM-3": {Key: "MM-3", Done: true, Updated: daysAgo(90)},
@@ -2565,7 +2569,7 @@ func TestDefaultsAreNotSaved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.jql() != defaultJQL || cfg.tmuxSession() != "taskboard" || cfg.agent(false) != "claude" || cfg.Repos[0].plansDir() != "plans" {
+	if cfg.jql() != defaultJQL || cfg.issueQuery() != defaultIssueQuery || cfg.tmuxSession() != "taskboard" || cfg.agent(false) != "claude" || cfg.Repos[0].plansDir() != "plans" {
 		t.Errorf("defaults not applied: jql %q, session %q, agent %q, plans %q", cfg.jql(), cfg.tmuxSession(), cfg.agent(false), cfg.Repos[0].plansDir())
 	}
 	path := filepath.Join(t.TempDir(), "taskboard.json")
@@ -2573,7 +2577,7 @@ func TestDefaultsAreNotSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(path)
-	for _, def := range []string{"claude", `"taskboard"`, `"plans"`, "statusCategory", "done_jql"} {
+	for _, def := range []string{"claude", `"taskboard"`, `"plans"`, "statusCategory", "done_jql", "@me", "github"} {
 		if strings.Contains(string(raw), def) {
 			t.Errorf("saved config contains the default %s; defaults belong in placeholders:\n%s", def, raw)
 		}
@@ -2719,7 +2723,7 @@ func TestDecodeEpicFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []JiraIssue{
+	want := []Ticket{
 		{Key: "MM-10", Summary: "Epic", Status: "Open", Epic: true},
 		{Key: "MM-11", Summary: "Story", Status: "Open", Parent: "MM-10", ParentSummary: "Epic", Assignee: "Jack"},
 		{Key: "MM-12", Summary: "Subtask", Status: "Open"},
@@ -2745,8 +2749,8 @@ func TestChangedJQL(t *testing.T) {
 }
 
 func TestMoveChild(t *testing.T) {
-	a := []JiraIssue{{Key: "MM-1"}, {Key: "MM-2"}}
-	children := map[string][]JiraIssue{"MM-10": a, "MM-20": {{Key: "MM-3"}}}
+	a := []Ticket{{Key: "MM-1"}, {Key: "MM-2"}}
+	children := map[string][]Ticket{"MM-10": a, "MM-20": {{Key: "MM-3"}}}
 	keys := func(epic string) []string {
 		var ks []string
 		for _, c := range children[epic] {
@@ -2755,7 +2759,7 @@ func TestMoveChild(t *testing.T) {
 		return ks
 	}
 
-	moveChild(children, "MM-2", JiraIssue{Key: "MM-2", Summary: "Renamed", Parent: "MM-10"}, true)
+	moveChild(children, "MM-2", Ticket{Key: "MM-2", Summary: "Renamed", Parent: "MM-10"}, true)
 	if got := keys("MM-10"); !slices.Equal(got, []string{"MM-2", "MM-1"}) || children["MM-10"][0].Summary != "Renamed" {
 		t.Errorf("changed in place: MM-10 = %v, want MM-2 first with its new summary", children["MM-10"])
 	}
@@ -2763,19 +2767,19 @@ func TestMoveChild(t *testing.T) {
 		t.Errorf("the old list was changed in place: %v", a)
 	}
 
-	moveChild(children, "MM-1", JiraIssue{Key: "MM-1", Parent: "MM-20"}, true)
+	moveChild(children, "MM-1", Ticket{Key: "MM-1", Parent: "MM-20"}, true)
 	if !slices.Equal(keys("MM-10"), []string{"MM-2"}) || !slices.Equal(keys("MM-20"), []string{"MM-1", "MM-3"}) {
 		t.Errorf("moved: %v", children)
 	}
 
-	moveChild(children, "MM-4", JiraIssue{Key: "MM-4", Parent: "MM-10"}, true)
-	moveChild(children, "MM-5", JiraIssue{Key: "MM-5", Parent: "MM-99"}, true)
+	moveChild(children, "MM-4", Ticket{Key: "MM-4", Parent: "MM-10"}, true)
+	moveChild(children, "MM-5", Ticket{Key: "MM-5", Parent: "MM-99"}, true)
 	if !slices.Equal(keys("MM-10"), []string{"MM-4", "MM-2"}) || len(children) != 2 {
 		t.Errorf("new child of a cached epic, then of an epic not cached: %v", children)
 	}
 
-	moveChild(children, "MM-3", JiraIssue{}, false)
-	moveChild(children, "MM-2", JiraIssue{Key: "MM-2"}, true)
+	moveChild(children, "MM-3", Ticket{}, false)
+	moveChild(children, "MM-2", Ticket{Key: "MM-2"}, true)
 	if !slices.Equal(keys("MM-20"), []string{"MM-1"}) || !slices.Equal(keys("MM-10"), []string{"MM-4"}) {
 		t.Errorf("deleted, then moved out of every epic: %v", children)
 	}
@@ -2783,7 +2787,7 @@ func TestMoveChild(t *testing.T) {
 
 func TestBuildTasksEpicFields(t *testing.T) {
 	cfg := testConfig(t)
-	tasks := buildTasks(cfg, sources{issues: map[string]JiraIssue{
+	tasks := buildTasks(cfg, sources{issues: map[string]Ticket{
 		"MM-10": {Key: "MM-10", Summary: "Epic", Epic: true},
 		"MM-11": {Key: "MM-11", Summary: "Story", Parent: "MM-10", ParentSummary: "Epic"},
 	}}, time.Now())
@@ -2803,7 +2807,7 @@ func TestBuildEpics(t *testing.T) {
 	cfg := testConfig(t)
 	now := time.Now()
 	tasks := buildTasks(cfg, sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-10": {Key: "MM-10", Summary: "Epic", Epic: true},
 			"MM-11": {Key: "MM-11", Summary: "Coding", Parent: "MM-10", Updated: now},
 			"MM-12": {Key: "MM-12", Summary: "Failing", Parent: "MM-10", Updated: now},
@@ -2814,7 +2818,7 @@ func TestBuildEpics(t *testing.T) {
 		prs:       []PR{{Key: "MM-12", State: "OPEN", CI: CIFailing}},
 		worktrees: []Worktree{{Key: "MM-11", Path: "/src/mm-MM-11"}},
 	}, now)
-	children := map[string][]JiraIssue{
+	children := map[string][]Ticket{
 		"MM-10": {
 			{Key: "MM-12", Summary: "Failing"},
 			{Key: "MM-30", Summary: "Done theirs", Status: "Closed", Done: true, Assignee: "Jack"},
@@ -2840,7 +2844,7 @@ func TestBuildEpics(t *testing.T) {
 	if c := g.Children[0]; !c.OnBoard || c.StageLabel != "CI failing" || c.Tone != "fail" {
 		t.Errorf("on-board child = %+v", c)
 	}
-	if c := g.Children[2]; c.OnBoard || c.Assignee != "Jack" || c.JiraURL != cfg.issueURL("MM-31") {
+	if c := g.Children[2]; c.OnBoard || c.Assignee != "Jack" || c.TicketURL != cfg.issueURL("MM-31") {
 		t.Errorf("off-board child = %+v", c)
 	}
 }
@@ -2852,7 +2856,7 @@ func TestTaskGroup(t *testing.T) {
 	}{
 		{Task{Key: "MM-1", Epic: true, Stage: StageTicket}, groupEpics},
 		{Task{Key: "MM-2", Epic: true, Stage: StageInReview, PR: &PR{}}, groupWaiting},
-		{Task{Key: "MM-3", Epic: true, Stage: StageDone, JiraDone: true}, groupDone},
+		{Task{Key: "MM-3", Epic: true, Stage: StageDone, TicketDone: true}, groupDone},
 		{Task{Key: "MM-4", Stage: StageTicket}, groupNotStarted},
 	}
 	for _, c := range cases {
@@ -2923,7 +2927,7 @@ func TestIndexEpics(t *testing.T) {
 	cfg := testConfig(t)
 	board := NewBoard(cfg)
 	tasks := buildTasks(cfg, sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-10": {Key: "MM-10", Summary: "Big epic", Epic: true},
 			"MM-11": {Key: "MM-11", Summary: "My story", Parent: "MM-10", ParentSummary: "Big epic"},
 			"MM-12": {Key: "MM-12", Summary: "Orphan story", Parent: "MM-99", ParentSummary: "Someone's epic"},
@@ -2931,7 +2935,7 @@ func TestIndexEpics(t *testing.T) {
 	}, time.Now())
 	board.snap = Snapshot{
 		Tasks:   tasks,
-		Epics:   buildEpics(cfg, tasks, map[string][]JiraIssue{"MM-10": {{Key: "MM-40", Summary: "Their story", Status: "Open", Assignee: "Jack"}}}),
+		Epics:   buildEpics(cfg, tasks, map[string][]Ticket{"MM-10": {{Key: "MM-40", Summary: "Their story", Status: "Open", Assignee: "Jack"}}}),
 		Updated: time.Now(),
 	}
 	h := newServer(board, "")
@@ -3133,5 +3137,229 @@ func TestWriteNewConfig(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(path); string(b) != "three" {
 		t.Errorf("config = %q, want three", b)
+	}
+}
+
+func issueConfig(t *testing.T) *Config {
+	t.Helper()
+	cfg := testConfig(t)
+	cfg.Repos = append(cfg.Repos, RepoConfig{Name: "wiggin77/taskboard", IssueKey: " tb"})
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestIssueKeyConfig(t *testing.T) {
+	cfg := issueConfig(t)
+	if got := cfg.Repos[1].IssueKey; got != "TB" {
+		t.Errorf("issue_key = %q, want it trimmed and upper-cased", got)
+	}
+	for in, want := range map[string]string{"tb-42-fix": "TB-42", "MM-1-x": "MM-1", "xTB-4": "", "TBX-4": ""} {
+		if got := cfg.findKey(in); got != want {
+			t.Errorf("findKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if repo, n, ok := cfg.issueRepo("TB-42"); !ok || repo != "wiggin77/taskboard" || n != 42 {
+		t.Errorf("issueRepo(TB-42) = %q %d %v", repo, n, ok)
+	}
+	if _, _, ok := cfg.issueRepo("MM-42"); ok {
+		t.Error("a Jira key is not an issue key")
+	}
+	for key, want := range map[string]string{
+		"TB-42": "https://github.com/wiggin77/taskboard/issues/42",
+		"MM-1":  "https://example.atlassian.net/browse/MM-1",
+	} {
+		if got := cfg.issueURL(key); got != want {
+			t.Errorf("issueURL(%s) = %q, want %q", key, got, want)
+		}
+	}
+	if cfg.tracker("TB-1") != trackerIssue || cfg.tracker("MM-1") != trackerJira {
+		t.Error("tracker names the wrong tracker")
+	}
+	if got := cfg.issueKey("Wiggin77/Taskboard", 7); got != "TB-7" {
+		t.Errorf("issueKey = %q, want TB-7 whatever the repo's case", got)
+	}
+	if got := cfg.issueKey("mattermost/mattermost", 7); got != "" {
+		t.Errorf("issueKey for a repo without issue_key = %q", got)
+	}
+
+	base := `"project_keys":["MM"],"jira":{"base_url":"https://x.atlassian.net"},"repos":`
+	for _, bad := range []string{
+		`[{"name":"a/b","issue_key":"T-B"}]`,
+		`[{"name":"a/b","issue_key":"1T"}]`,
+		`[{"name":"a/b","issue_key":"mm"}]`,
+		`[{"name":"a/b","issue_key":"TB"},{"name":"a/c","issue_key":"tb"}]`,
+		`[{"name":"taskboard","issue_key":"TB"}]`,
+	} {
+		if _, err := parseConfig([]byte(`{` + base + bad + `}`)); err == nil || !strings.Contains(err.Error(), "repos[") {
+			t.Errorf("%s: error = %v, want one naming the repo", bad, err)
+		}
+	}
+	for _, bad := range []string{"is:open", "assignee:@me repo:a/c", "-is:pr", "label:x (state:closed)", "Closed:>2026-01-01", "type:issue"} {
+		if _, err := parseConfig([]byte(`{` + base + `[{"name":"a/b"}],"github":{"issue_query":"` + bad + `"}}`)); err == nil || !strings.Contains(err.Error(), "github.issue_query") {
+			t.Errorf("issue_query %q: error = %v, want one naming github.issue_query", bad, err)
+		}
+	}
+	for _, ok := range []string{"involves:@me", "label:is:great", "author:@me sort:updated"} {
+		if _, err := parseConfig([]byte(`{` + base + `[{"name":"a/b"}],"github":{"issue_query":"` + ok + `"}}`)); err != nil {
+			t.Errorf("issue_query %q: %v", ok, err)
+		}
+	}
+}
+
+func TestIssueSearches(t *testing.T) {
+	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	if n := len(prSearches(testConfig(t), now)); n != searchReviewed+1 {
+		t.Errorf("%d searches without issue_key, want no issue searches", n)
+	}
+	searches := prSearches(issueConfig(t), now)
+	if len(searches) != searchIssuesClosed+1 {
+		t.Fatalf("%d searches, want the two issue searches added", len(searches))
+	}
+	if got := searches[searchIssuesOpen]; got.query != "is:issue is:open assignee:@me repo:wiggin77/taskboard" || got.kind != issueKind {
+		t.Errorf("open issue search = %+v", got)
+	}
+	if got := searches[searchIssuesClosed].query; got != "is:issue is:closed assignee:@me repo:wiggin77/taskboard closed:>=2026-11-11" {
+		t.Errorf("closed issue search = %q", got)
+	}
+	cfg := issueConfig(t)
+	cfg.GitHub.IssueQuery = "  involves:@me label:mine "
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got := prSearches(cfg, now)[searchIssuesOpen].query; got != "is:issue is:open involves:@me label:mine repo:wiggin77/taskboard" {
+		t.Errorf("open issue search with github.issue_query = %q", got)
+	}
+	query, _ := searchQuery(searches, []pageRequest{{search: searchIssuesOpen, first: 100}})
+	if !strings.Contains(query, "fragment issue on Issue {") || strings.Contains(query, "on PullRequest") {
+		t.Errorf("query should carry only the issue fragment:\n%s", query)
+	}
+}
+
+func TestGitHubResultIssues(t *testing.T) {
+	cfg := issueConfig(t)
+	node := func(repo string, number int, state, reason string, updated int64) ghPRNode {
+		var n ghPRNode
+		n.Number, n.Title, n.State, n.StateReason, n.UpdatedAt = number, fmt.Sprintf("Issue %d", number), state, reason, time.Unix(updated, 0)
+		n.Repository.NameWithOwner = repo
+		return n
+	}
+	found := make([][]ghPRNode, searchIssuesClosed+1)
+	found[searchIssuesOpen] = []ghPRNode{
+		node("wiggin77/taskboard", 1, "OPEN", "", 100),
+		node("wiggin77/taskboard", 2, "OPEN", "", 100),
+		node("other/repo", 3, "OPEN", "", 100),
+	}
+	found[searchIssuesClosed] = []ghPRNode{
+		node("wiggin77/taskboard", 2, "CLOSED", "COMPLETED", 200),
+		node("wiggin77/taskboard", 4, "CLOSED", "NOT_PLANNED", 100),
+	}
+	res := githubResult(cfg, "me", found)
+	if got := slices.Sorted(maps.Keys(res.tickets)); !slices.Equal(got, []string{"TB-1", "TB-2", "TB-4"}) {
+		t.Errorf("tickets %v, want only issues in repos with issue_key", got)
+	}
+	if is := res.tickets["TB-1"]; is.Done || is.Status != "Open" || is.Summary != "Issue 1" {
+		t.Errorf("TB-1 = %+v", is)
+	}
+	if is := res.tickets["TB-2"]; !is.Done || is.Status != "Closed" {
+		t.Errorf("TB-2 = %+v, want the newer closed copy", is)
+	}
+	if is := res.tickets["TB-4"]; is.Status != "Closed, not planned" {
+		t.Errorf("TB-4 status %q", is.Status)
+	}
+	if got := slices.Sorted(maps.Keys(res.resolved)); !slices.Equal(got, []string{"TB-2", "TB-4"}) {
+		t.Errorf("resolved %v, want the closed issues", got)
+	}
+	if res := githubResult(cfg, "me", found[:searchReviewed+1]); len(res.tickets) != 0 {
+		t.Errorf("tickets %v without issue searches", res.tickets)
+	}
+}
+
+func TestPRKeyFromClosingIssue(t *testing.T) {
+	cfg := issueConfig(t)
+	var n ghPRNode
+	if err := json.Unmarshal([]byte(`{"headRefName": "fix-login", "title": "Fix login",
+		"closingIssuesReferences": {"nodes": [{"number": 8, "repository": {"nameWithOwner": "other/repo"}}, {"number": 9, "repository": {"nameWithOwner": "wiggin77/taskboard"}}]}}`), &n); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.key(cfg); got != "TB-9" {
+		t.Errorf("key = %q, want TB-9 from the first closed issue in a repo with issue_key", got)
+	}
+	n.Title = "MM-5 Fix login"
+	if got := n.key(cfg); got != "MM-5" {
+		t.Errorf("key = %q, want the title's key before a closed issue", got)
+	}
+	var l PRLink
+	n.Title = "Fix login"
+	l.setKey(cfg, n)
+	if l.Key != "TB-9" || l.Tracker != trackerIssue || l.TicketURL != "https://github.com/wiggin77/taskboard/issues/9" {
+		t.Errorf("link = %+v", l)
+	}
+}
+
+func TestIssueTasks(t *testing.T) {
+	cfg := issueConfig(t)
+	now := time.Now()
+	s := sources{
+		issues:   map[string]Ticket{"MM-1": {Key: "MM-1", Summary: "Jira", Status: "Open"}},
+		resolved: map[string]bool{},
+		prs: []PR{
+			{Key: "TB-1", Number: 10, State: "MERGED", UpdatedAt: now, MergedAt: now},
+			{Key: "TB-2", Number: 11, State: "OPEN", UpdatedAt: now},
+		},
+		worktrees: []Worktree{{Key: "TB-2", Repo: "wiggin77/taskboard", Path: "/w/taskboard-TB-2"}},
+		plans:     []Plan{{Key: "TB-2", ModTime: now}, {Key: "TB-3", ModTime: now}},
+		sessions:  []Session{{Key: "TB-3", Target: "taskboard:1"}},
+	}
+	listed := map[string]Ticket{
+		"TB-1": {Key: "TB-1", Summary: "Open issue", Status: "Open", Updated: now},
+		"TB-2": {Key: "TB-2", Summary: "Issue in review", Status: "Open", Updated: now},
+	}
+	viewed := map[string]Ticket{"TB-3": {Key: "TB-3", Summary: "Closed issue", Status: "Closed", Done: true, Updated: now}}
+	s.issues = union(s.issues, viewed, listed)
+	tasks := buildTasks(cfg, s, now)
+	byKey := map[string]Task{}
+	for _, task := range tasks {
+		byKey[task.Key] = task
+	}
+	if task := byKey["TB-1"]; task.Stage != StageMergedTicketOpen || task.StageLabel() != "Merged, close issue" || task.Tracker != trackerIssue {
+		t.Errorf("TB-1 = %s (%s), want merged with the issue still open", task.StageLabel(), task.Tracker)
+	}
+	if task := byKey["TB-2"]; task.Stage != StageInReview || task.Worktree == nil || task.Plan == nil || task.TicketURL != "https://github.com/wiggin77/taskboard/issues/2" {
+		t.Errorf("TB-2 = %+v, want its PR, worktree and plan joined", task)
+	}
+	if task := byKey["TB-3"]; task.Stage != StageCleanup || task.Plan == nil {
+		t.Errorf("TB-3 = %s, want a closed issue with a window to clean up", task.StageLabel())
+	}
+	if task := byKey["MM-1"]; task.Tracker != trackerJira || task.StageLabel() != "Not started" {
+		t.Errorf("MM-1 = %+v", task)
+	}
+	jira := Task{Tracker: trackerJira, Stage: StageMergedTicketOpen}
+	if got := jira.StageLabel(); got != "Merged, update Jira" {
+		t.Errorf("Jira label %q", got)
+	}
+}
+
+func TestViewGitHubIssues(t *testing.T) {
+	cfg := issueConfig(t)
+	var gotQuery string
+	post := func(_ context.Context, query string, vars map[string]string) ([]byte, error) {
+		gotQuery = query
+		return []byte(`{"data": {"i0": {"issue": {"number": 5, "title": "Old work", "state": "CLOSED", "stateReason": "COMPLETED",
+			"repository": {"nameWithOwner": "wiggin77/taskboard"}}}, "i1": {"issue": null}}, "errors": [{"type": "NOT_FOUND", "message": "Could not resolve to an Issue"}]}`), fmt.Errorf("gh: exit status 1")
+	}
+	v, err := viewGitHub(context.Background(), post, cfg, nil, []string{"TB-5", "TB-6", "TB-7"})
+	if err != nil {
+		t.Errorf("err = %v, want none for an issue GitHub can't find, since it shows as not found", err)
+	}
+	if !strings.Contains(gotQuery, "issue(number: 6) { ...issue }") || !strings.Contains(gotQuery, "fragment issue on Issue") || strings.Contains(gotQuery, "linkPR") {
+		t.Errorf("query:\n%s", gotQuery)
+	}
+	if is := v.tickets["TB-5"]; len(v.tickets) != 1 || !is.Done || is.Key != "TB-5" || is.Summary != "Old work" {
+		t.Errorf("tickets = %+v", v.tickets)
+	}
+	if len(v.missing) != 1 || !v.missing["TB-6"] {
+		t.Errorf("missing = %v, want the issue GitHub couldn't resolve, not the unanswered TB-7", v.missing)
 	}
 }

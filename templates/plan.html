@@ -51,7 +51,7 @@ article img{max-width:100%}
 <body>
 <header>
   <nav>
-    <a href="{{.Task.JiraURL}}" target="{{.Task.JiraURL}}" data-tab data-group="{{.Task.Key}}">Jira</a>
+    <a href="{{.Task.TicketURL}}" target="{{.Task.TicketURL}}" data-tab data-group="{{.Task.Key}}">{{.Task.Tracker}}</a>
     {{with .Task.PR}}<a href="{{.URL}}" target="{{.URL}}" data-tab data-group="{{$.Task.Key}}">PR #{{.Number}}</a>{{end}}
     {{with .Task.Plan.GitHubURL}}<a href="{{.}}" target="{{.}}" data-tab data-group="{{$.Task.Key}}">Plan on GitHub</a>{{end}}
   </nav>

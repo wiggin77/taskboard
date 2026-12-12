@@ -192,7 +192,7 @@ a:hover{text-decoration:underline}
 {{end}}
 
 {{if and (not .Sections) (not .Updated.IsZero)}}
-<p class="empty">No tasks yet. Check jira.jql, project_keys and repos in your config.</p>
+<p class="empty">No tasks yet. Check jira.jql, project_keys and repos (with their issue_key) in your config.</p>
 {{end}}
 
 <section id="highlighted" hidden>
@@ -212,7 +212,7 @@ a:hover{text-decoration:underline}
     {{template "taskrow" (row .Task $)}}
     {{range .Children}}
       <li class="child{{if .OnBoard}} tone-{{.Tone}}{{end}}{{if .Done}} child-done{{end}}">
-        {{if .OnBoard}}<a class="key" href="#" data-goto="{{.Key}}" title="Go to its row">{{.Key}}</a>{{else}}<a class="key" href="{{.JiraURL}}" target="{{.JiraURL}}" data-tab data-group="{{.Key}}" title="Open in Jira">{{.Key}}</a>{{end}}
+        {{if .OnBoard}}<a class="key" href="#" data-goto="{{.Key}}" title="Go to its row">{{.Key}}</a>{{else}}<a class="key" href="{{.TicketURL}}" target="{{.TicketURL}}" data-tab data-group="{{.Key}}" title="Open in Jira">{{.Key}}</a>{{end}}
         <span class="child-summary">{{.Summary}}</span>
         {{if .OnBoard}}<span class="stage">{{.StageLabel}}</span>{{else}}<span class="meta">{{.Status}}, {{or .Assignee "unassigned"}}</span>{{end}}
       </li>
@@ -525,7 +525,7 @@ taskboardExtension.onInstalled(state => {
         </ol>
       </div>
       <div class="links">
-        {{if not .NoTicket}}<a href="{{.JiraURL}}" target="{{.JiraURL}}" data-tab data-group="{{.Key}}">Jira{{with .JiraStatus}} <span class="meta">{{.}}</span>{{end}}{{if .JiraMissing}} <span class="meta">not found</span>{{end}}</a>{{end}}
+        {{if not .NoTicket}}<a href="{{.TicketURL}}" target="{{.TicketURL}}" data-tab data-group="{{.Key}}">{{.Tracker}}{{with .TicketStatus}} <span class="meta">{{.}}</span>{{end}}{{if .TicketMissing}} <span class="meta">not found</span>{{end}}</a>{{end}}
         {{if .Parent}}{{if index $p.EpicGroups .Parent}}<a href="#epic-{{.Parent}}" data-to-epic="{{.Parent}}" title="{{.ParentSummary}}">epic {{.Parent}}</a>{{else}}<a href="{{.ParentURL}}" target="{{.ParentURL}}" data-tab data-group="{{.Parent}}" title="{{.ParentSummary}}">epic {{.Parent}}</a>{{end}}{{end}}
         {{with .PR}}<a href="{{.URL}}" target="{{.URL}}" data-tab data-group="{{$.Key}}">PR #{{.Number}}{{with .CI.String}} <span class="meta">{{.}}</span>{{end}}</a>{{end}}
         {{with .Worktree}}<span class="meta" title="{{.Path}}">worktree {{.Dir}}</span>{{end}}

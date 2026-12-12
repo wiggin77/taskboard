@@ -6,9 +6,9 @@
 
 Keep a dozen parallel coding-agent sessions on track.
 
-Each session works in its own worktree on its own ticket, and the hard part is knowing which one needs you: a plan to review, a failing CI run, a PR ready to merge, a merged ticket to close, a worktree to clean up. taskboard joins Jira tickets, GitHub PRs, plan files, git worktrees and tmux windows into one board, one row per task, with what needs you first.
+Each session works in its own worktree on its own ticket, and the hard part is knowing which one needs you: a plan to review, a failing CI run, a PR ready to merge, a merged ticket to close, a worktree to clean up. taskboard joins Jira tickets or GitHub issues, GitHub PRs, plan files, git worktrees and tmux windows into one board, one row per task, with what needs you first.
 
-From the board you can start a session for a ticket (a worktree plus a tmux window running your agent), attach to it in a browser or native terminal, approve plans, review PRs and clean up after the work merges. That works on the taskboard machine, and from another computer or your phone with a client certificate. Sessions you start yourself show up too, as long as the ticket key is in the branch and tmux window names. Jira is the only ticket tracker supported today.
+From the board you can start a session for a ticket (a worktree plus a tmux window running your agent), attach to it in a browser or native terminal, approve plans, review PRs and clean up after the work merges. That works on the taskboard machine, and from another computer or your phone with a client certificate. Sessions you start yourself show up too, as long as the ticket key is in the branch and tmux window names. Tickets come from Jira, or from GitHub issues in repos you give an issue key (see [GitHub issues](#github-issues)).
 
 ## Quick start
 
@@ -33,7 +33,7 @@ The macOS builds aren't signed. If macOS refuses to run one, clear the quarantin
 
 ## Using the board
 
-Tasks move through Ticket, Plan, Code, Review, Ready, Merged and Done. The Needs you section at the top lists the tasks waiting on you: CI failing, changes requested, review requested, ready to merge (approved, with checks done and no one else still asked to review), plan needs review, and merged but Jira not yet updated. Done tasks that still have a worktree or tmux window go to Needs clean-up (a repo's main checkout on the ticket's branch doesn't count). Done shows tasks whose PR merged, or whose ticket was resolved, in the last `done_days` days (default 30).
+Tasks move through Ticket, Plan, Code, Review, Ready, Merged and Done. The Needs you section at the top lists the tasks waiting on you: CI failing, changes requested, review requested, ready to merge (approved, with checks done and no one else still asked to review), plan needs review, and merged but the Jira ticket or GitHub issue still open. Done tasks that still have a worktree or tmux window go to Needs clean-up (a repo's main checkout on the ticket's branch doesn't count). Done shows tasks whose PR merged, or whose ticket was resolved, in the last `done_days` days (default 30).
 
 - **Refreshing.** While a board tab is open, taskboard refreshes every `poll_interval` (default 5m) and the page reloads only when something changed. With no tab open it stops asking Jira and GitHub. The Refresh button refreshes now. Set `manual_refresh` to refresh only when you ask.
 - **Highlights.** Hover over a row and click the bookmark at its left edge to highlight it. Highlighted rows are also copied into a Highlighted section at the top of the board, which the Highlighted chip jumps to. Highlights are saved next to the config file, so every device sees them.
@@ -46,17 +46,27 @@ Starting, stopping and cleaning up sessions, approving plans, highlighting and S
 
 ## Conventions
 
-Everything is joined on the ticket key, which is any Jira key in one of your `project_keys` (case-insensitive):
+Everything is joined on the ticket key, which is any Jira key in one of your `project_keys`, or a GitHub issue key like `TB-42` (case-insensitive):
 
 | Source | Where the key must appear |
 |---|---|
-| Jira | Tickets returned by `jira.jql`, plus any key found below |
-| PR | Branch name, or PR title as a fallback. A PR without a key becomes its own task, shown as `repo#number` |
+| Ticket | Jira tickets returned by `jira.jql` and GitHub issues matching `github.issue_query` in repos with an `issue_key`, plus any key found below |
+| PR | Branch name, or PR title as a fallback, or else a GitHub issue the PR closes. A PR without a key becomes its own task, shown as `repo#number` |
 | Worktree | Branch name |
 | Plan | File name in the repo's `plans_dir`, e.g. `plans/MM-1234.md` or `plans/2026-10-07-MM-1234-history-sync.md` |
 | Session | tmux window name |
 
 The key can be anywhere in a name, as long as no letter or digit comes right before it and no digit right after it: `fix-mm-1234-login` matches MM-1234, `xMM-1234` matches nothing. When a name has more than one key, the first one counts.
+
+### GitHub issues
+
+For a repo that tracks its work in GitHub issues, give it an `issue_key` in `repos` (or Issue key in Settings):
+
+```json
+{"name": "wiggin77/taskboard", "path": "~/src/taskboard", "issue_key": "TB"}
+```
+
+Issue #42 in that repo then has the key `TB-42`, and works like a Jira key: name the branch `TB-42-fix-login`, the plan `plans/TB-42.md`, and so on. Open issues assigned to you become tasks, and issues closed in the last `done_days` days count as done. To pick other issues, set `github.issue_query` (Issue search in Settings) to GitHub search terms such as `involves:@me` or `assignee:@me label:taskboard`; taskboard adds the open or closed state, the repos and the date window, so the query can't use `is:`, `state:`, `type:`, `repo:` or `closed:`. An issue must match every term: this search has no `OR` between qualifiers. An issue outside the query still gets a row once a branch, window or PR names its key. A PR that closes an issue (`Fixes #42` in its description) joins that issue's row even when its branch doesn't name the key. The key can't be one of your `project_keys`, and each repo needs its own.
 
 ### Plans
 
@@ -134,7 +144,7 @@ security import mac-laptop.p12 -k ~/Library/Keychains/login.keychain-db -P '<pas
 
 ## Tab groups
 
-The optional tab groups extension (Chrome, Edge, Firefox 140+) opens each ticket's Jira issue, PR, plan and terminal in a browser tab group named after the ticket. Review rows join the group of their PR's ticket, taken from its branch name, then its title, then the first key in its description. Tabs open in the background in the board's window, so you can open a row's PR, ticket and terminal in turn without leaving the board; a link whose tab is already open there leaves it as it is. To switch to each tab instead, turn on Switch to each tab a link opens in the extension's options. Only plain clicks are grouped; without the extension, links open as usual, and Ctrl-click (Cmd-click on a Mac) or a middle click opens one in the background.
+The optional tab groups extension (Chrome, Edge, Firefox 140+) opens each ticket's Jira issue or GitHub issue, PR, plan and terminal in a browser tab group named after the ticket. Review rows join the group of their PR's ticket, taken from its branch name, then its title, then an issue it closes, then the first key in its description. Tabs open in the background in the board's window, so you can open a row's PR, ticket and terminal in turn without leaving the board; a link whose tab is already open there leaves it as it is. To switch to each tab instead, turn on Switch to each tab a link opens in the extension's options. Only plain clicks are grouped; without the extension, links open as usual, and Ctrl-click (Cmd-click on a Mac) or a middle click opens one in the background.
 
 To install it, click the puzzle-piece button in the board's header and follow the install page:
 
@@ -148,7 +158,7 @@ The extension works on `http://127.0.0.1`, `http://localhost` and the address it
 - Jira is read through `acli`, as whatever account it's logged in as. `jira.base_url` is only used for links. `jira.jql` picks your open tickets (default: assigned to you and not done). `jira.done_jql` says which done tickets are yours (default `assignee = currentUser()`); taskboard adds the done status and date window, so it can't have an `ORDER BY`.
 - Task PRs are PRs in your `repos` that you authored or that are assigned to you, so an agent that assigns its PR back to you (such as Matty or Cursor) shows up as your task. `github.ignore_assigned_authors` skips assigned PRs from accounts such as a cherry-pick bot; use `app/<name>` for a GitHub app.
 - Reviews lists open PRs in your `repos` that request your review or that you've reviewed. Other repos lists the same for every other repo, plus your own open PRs there, limited to `github.organizations` when that is set.
-- `merged_pr_days` (default 90) is how far back merged PRs are checked for "merged, update Jira".
+- `merged_pr_days` (default 90) is how far back merged PRs are checked for "merged, update Jira" (or "merged, close issue").
 - The first refresh views each Jira ticket once (about 30s for 100 tickets); later refreshes only view tickets that changed.
 - When a source fails, a banner says so and the board keeps that source's last good data, with its age in the header. When GitHub's API budget (shared with everything using your `gh` login) runs low, taskboard pauses GitHub requests until it resets.
 
