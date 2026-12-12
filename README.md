@@ -33,11 +33,12 @@ The macOS builds aren't signed. If macOS refuses to run one, clear the quarantin
 
 ## Using the board
 
-Tasks move through Ticket, Plan, Code, Review, Ready, Merged and Done. The Needs you section at the top lists the tasks waiting on you: CI failing, changes requested, review requested, ready to merge (approved, with checks done and no one else still asked to review), plan needs review, and merged but Jira not yet updated. Done tasks that still have a worktree or tmux window go to Needs clean-up (a repo's main checkout on the ticket's branch doesn't count). Done shows tasks whose PR merged, or whose ticket was resolved, in the last `done_days` days (default 30).
+Tasks move through Ticket, Plan, Code, Review, Ready, Merged and Done. The Needs you section at the top lists the tasks waiting on you: CI failing, changes requested, review requested, ready to merge (approved, with checks done and no one else still asked to review), plan needs review, and merged but Jira not yet updated. Plans you put in the backlog wait in the Plans section instead. Done tasks that still have a worktree or tmux window go to Needs clean-up (a repo's main checkout on the ticket's branch doesn't count). Done shows tasks whose PR merged, or whose ticket was resolved, in the last `done_days` days (default 30).
 
 - **Refreshing.** While a board tab is open, taskboard refreshes every `poll_interval` (default 5m) and the page reloads only when something changed. With no tab open it stops asking Jira and GitHub. The Refresh button refreshes now. Set `manual_refresh` to refresh only when you ask.
-- **Highlights.** Hover over a row and click the bookmark at its left edge to highlight it. Highlighted rows are also copied into a Highlighted section at the top of the board, which the Highlighted chip jumps to. Highlights are saved next to the config file, so every device sees them.
-- **Epics** have their own section listing each open epic's child tickets, including other people's. Your own children also keep their full rows in the stage sections.
+- **Highlights.** Hover over a row, including a ticket under an epic, and click the bookmark at its left edge to highlight it. Highlighted rows are also copied into a Highlighted section at the top of the board, which the Highlighted chip jumps to. Highlights are saved next to the config file, so every device sees them.
+- **Epics** have their own section listing each open epic's child tickets, including other people's, each with a Jira link and session buttons. Your own children also keep their full rows in the stage sections.
+- Each open ticket shows its Jira priority next to its key.
 - **Sections** collapse when you click their heading, and the chips at the top jump to them. Done starts collapsed.
 - **Theme.** The theme button cycles between your system setting, light and dark.
 - **Settings** edits every config option and applies it straight away; only `listen` needs a restart. An empty field uses the default shown as its placeholder. Saving rewrites the file in a standard layout, dropping hand formatting and unknown keys.
@@ -69,7 +70,7 @@ status: approved
 # MM-1234 plan
 ```
 
-Any other plan shows as **Plan needs review** until a PR is opened. When a ticket has several plans, the most recently modified one counts. The plan page renders the Markdown and has an **Approve** button that writes `status: approved` into the file for you. It refuses if the plan changed since you opened the page.
+A plan with `status: backlog` is deferred: it shows as **Plan in backlog** in the Plans section, just above Done, instead of in Needs you. Any other plan shows as **Plan needs review** until a PR is opened. When a ticket has several plans, the most recently modified one counts. The plan page renders the Markdown and has **Approve** and **Backlog** buttons that write `status: approved` or `status: backlog` into the file for you; approve a backlog plan when you pick it up again. Both refuse if the plan changed since you opened the page.
 
 Coding agents don't know this convention. To have them follow it, add something like this to each repo's `CLAUDE.md` or `AGENTS.md`:
 

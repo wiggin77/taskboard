@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -99,6 +100,7 @@ func TestStageFor(t *testing.T) {
 		{"draft plan", Task{Plan: &Plan{}}, StagePlanning},
 		{"draft plan with session", Task{Plan: &Plan{}, Session: &Session{}}, StagePlanning},
 		{"approved plan with session", Task{Plan: &Plan{Approved: true}, Session: &Session{}}, StageCoding},
+		{"backlog plan with session", Task{Plan: &Plan{Backlog: true}, Session: &Session{}}, StagePlanBacklog},
 		{"worktree only", Task{Worktree: &Worktree{}}, StageCoding},
 		{"draft PR", Task{PR: &PR{State: "OPEN", Draft: true, CI: CIFailing}}, StageCoding},
 		{"open PR", Task{PR: &PR{State: "OPEN", Review: "REVIEW_REQUIRED", CI: CIPassing}}, StageInReview},
@@ -638,23 +640,24 @@ func TestParseWorktrees(t *testing.T) {
 	}
 }
 
-func TestPlanApproved(t *testing.T) {
-	cases := map[string]bool{
-		"---\nstatus: approved\n---\n# Plan":       true,
-		"---\ntitle: x\nstatus: \"Approved\"\n---": true,
-		"---\nstatus: draft\n---\n":                false,
-		"# Plan\nstatus: approved\n":               false,
-		"---\ntitle: x\n---\nstatus: approved\n":   false,
-		"":                                         false,
+func TestPlanStatus(t *testing.T) {
+	cases := map[string]string{
+		"---\nstatus: approved\n---\n# Plan":       "approved",
+		"---\ntitle: x\nstatus: \"Approved\"\n---": "approved",
+		"---\nstatus: Backlog\n---\n":              "backlog",
+		"---\nstatus: draft\n---\n":                "draft",
+		"# Plan\nstatus: approved\n":               "",
+		"---\ntitle: x\n---\nstatus: approved\n":   "",
+		"":                                         "",
 	}
 	for in, want := range cases {
-		if got := planApproved([]byte(in)); got != want {
-			t.Errorf("planApproved(%q) = %v, want %v", in, got, want)
+		if got := planStatus([]byte(in)); got != want {
+			t.Errorf("planStatus(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-func TestApprovePlan(t *testing.T) {
+func TestSetPlanStatus(t *testing.T) {
 	cases := map[string]string{
 		"# Plan\n":                        "---\nstatus: approved\n---\n# Plan\n",
 		"":                                "---\nstatus: approved\n---\n",
@@ -665,13 +668,16 @@ func TestApprovePlan(t *testing.T) {
 		"---\nstatus: draft\n":                    "---\nstatus: approved\n---\n---\nstatus: draft\n",
 	}
 	for in, want := range cases {
-		got := approvePlan([]byte(in))
+		got := setPlanStatus([]byte(in), planApproved)
 		if string(got) != want {
-			t.Errorf("approvePlan(%q) = %q, want %q", in, got, want)
+			t.Errorf("setPlanStatus(%q) = %q, want %q", in, got, want)
 		}
-		if !planApproved(got) {
-			t.Errorf("approvePlan(%q) is not approved", in)
+		if planStatus(got) != planApproved {
+			t.Errorf("setPlanStatus(%q) is not approved", in)
 		}
+	}
+	if got := setPlanStatus([]byte("---\nstatus: approved\n---\n"), planBacklog); string(got) != "---\nstatus: backlog\n---\n" {
+		t.Errorf("backlog = %q", got)
 	}
 }
 
@@ -728,8 +734,19 @@ func TestApproveEndpoint(t *testing.T) {
 	if code := do("/approve/MM-1", local, hash); code != http.StatusNoContent {
 		t.Fatalf("approve: %d, want 204", code)
 	}
-	if got, _ := os.ReadFile(plan); !planApproved(got) {
-		t.Errorf("plan not approved: %q", got)
+	approved, _ := os.ReadFile(plan)
+	if planStatus(approved) != planApproved {
+		t.Errorf("plan not approved: %q", approved)
+	}
+	board.snap.Tasks[0].Plan.Approved = true
+	if p := page(local); strings.Contains(p, `id="approve"`) || !strings.Contains(p, `id="backlog"`) {
+		t.Error("an approved plan's page should offer Backlog but not Approve")
+	}
+	if code := do("/backlog/MM-1", local, planHash(approved)); code != http.StatusNoContent {
+		t.Fatalf("backlog: %d, want 204", code)
+	}
+	if got, _ := os.ReadFile(plan); planStatus(got) != planBacklog {
+		t.Errorf("plan not in backlog: %q", got)
 	}
 }
 
@@ -2647,6 +2664,7 @@ func TestHighlightEndpoint(t *testing.T) {
 	board.snap = Snapshot{
 		Tasks:   []Task{{Key: "MM-1", Stage: StageTicket}, {Key: "MM-2", Stage: StageTicket}},
 		Reviews: []PRLink{{Repo: "mattermost/logr", Number: 5, Role: RoleRequested}},
+		Epics:   []EpicGroup{{Task: Task{Key: "MM-10", Epic: true}, Children: []EpicChild{{Task: Task{Key: "MM-40"}}}}},
 		Updated: time.Now(),
 	}
 	h := newServer(board, "")
@@ -2689,14 +2707,18 @@ func TestHighlightEndpoint(t *testing.T) {
 	if want := []string{"MM-2", "mattermost/logr#5"}; !slices.Equal(res.Highlights, want) {
 		t.Errorf("highlights %v, want %v", res.Highlights, want)
 	}
+	if rec := do("POST", "/highlight", local, true, "id=MM-40&on=1"); rec.Code != http.StatusOK {
+		t.Errorf("epic child: %d, want 200", rec.Code)
+	}
 
 	rec = do("GET", "/version", local, false, "")
-	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || len(res.Highlights) != 2 {
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || len(res.Highlights) != 3 {
 		t.Errorf("version highlights: %s", rec.Body.String())
 	}
 	page := do("GET", "/", local, false, "").Body.String()
-	if !strings.Contains(page, `highlighted" data-id="MM-2"`) || !strings.Contains(page, `highlighted" data-id="mattermost/logr#5"`) {
-		t.Error("index should mark highlighted task and review rows")
+	if !strings.Contains(page, `highlighted" data-id="MM-2"`) || !strings.Contains(page, `highlighted" data-id="mattermost/logr#5"`) ||
+		!strings.Contains(page, `highlighted" data-id="MM-40"`) {
+		t.Error("index should mark highlighted task, review and epic child rows")
 	}
 	if strings.Contains(page, `highlighted" data-id="MM-1"`) {
 		t.Error("MM-1 is not highlighted")
@@ -2712,8 +2734,9 @@ func TestHighlightEndpoint(t *testing.T) {
 func TestDecodeEpicFields(t *testing.T) {
 	out := []byte(`[{"key":"MM-10","fields":{"summary":"Epic","status":{"name":"Open"},"issuetype":{"name":"Epic","hierarchyLevel":1}}},
 {"key":"MM-11","fields":{"summary":"Story","status":{"name":"Open"},"issuetype":{"name":"Story","hierarchyLevel":0},
- "parent":{"key":"MM-10","fields":{"summary":"Epic","issuetype":{"name":"Epic","hierarchyLevel":1}}},"assignee":{"displayName":"Jack"}}},
-{"key":"MM-12","fields":{"summary":"Subtask","status":{"name":"Open"},"issuetype":{"name":"Sub-task","hierarchyLevel":-1},
+ "parent":{"key":"MM-10","fields":{"summary":"Epic","issuetype":{"name":"Epic","hierarchyLevel":1}}},"assignee":{"displayName":"Jack"},
+ "priority":{"id":"2","name":"High"}}},
+{"key":"MM-12","fields":{"summary":"Subtask","status":{"name":"Open"},"issuetype":{"name":"Sub-task","hierarchyLevel":-1},"priority":{"name":"Unset"},
  "parent":{"key":"MM-11","fields":{"summary":"Story","issuetype":{"name":"Story","hierarchyLevel":0}}},"assignee":null}}]`)
 	issues, err := decodeIssues(out)
 	if err != nil {
@@ -2721,7 +2744,7 @@ func TestDecodeEpicFields(t *testing.T) {
 	}
 	want := []JiraIssue{
 		{Key: "MM-10", Summary: "Epic", Status: "Open", Epic: true},
-		{Key: "MM-11", Summary: "Story", Status: "Open", Parent: "MM-10", ParentSummary: "Epic", Assignee: "Jack"},
+		{Key: "MM-11", Summary: "Story", Status: "Open", Parent: "MM-10", ParentSummary: "Epic", Assignee: "Jack", Priority: "High"},
 		{Key: "MM-12", Summary: "Subtask", Status: "Open"},
 	}
 	if !slices.Equal(issues, want) {
@@ -2818,7 +2841,7 @@ func TestBuildEpics(t *testing.T) {
 		"MM-10": {
 			{Key: "MM-12", Summary: "Failing"},
 			{Key: "MM-30", Summary: "Done theirs", Status: "Closed", Done: true, Assignee: "Jack"},
-			{Key: "MM-31", Summary: "Open theirs", Status: "Open", Assignee: "Jack"},
+			{Key: "MM-31", Summary: "Open theirs", Status: "Open", Assignee: "Jack", Priority: "Highest"},
 		},
 		"MM-20": {{Key: "MM-32", Summary: "Never shown"}},
 	}
@@ -2837,11 +2860,24 @@ func TestBuildEpics(t *testing.T) {
 	if g.Open != 3 || g.Done != 2 {
 		t.Errorf("open %d done %d, want 3 and 2", g.Open, g.Done)
 	}
-	if c := g.Children[0]; !c.OnBoard || c.StageLabel != "CI failing" || c.Tone != "fail" {
+	if c := g.Children[0]; !c.OnBoard || c.StageLabel() != "CI failing" || c.Tone() != "fail" {
 		t.Errorf("on-board child = %+v", c)
 	}
-	if c := g.Children[2]; c.OnBoard || c.Assignee != "Jack" || c.JiraURL != cfg.issueURL("MM-31") {
+	if c := g.Children[2]; c.OnBoard || c.Assignee != "Jack" || c.JiraURL != cfg.issueURL("MM-31") || c.Priority != "Highest" ||
+		c.Stage != StageTicket || !c.CanStart() || c.Parent != "MM-10" {
 		t.Errorf("off-board child = %+v", c)
+	}
+	if c := g.Children[4]; c.Stage != StageDone || c.CanStart() {
+		t.Errorf("done off-board child = %+v, want done and not startable", c)
+	}
+
+	board := NewBoard(cfg)
+	board.snap = Snapshot{Tasks: tasks, Epics: groups}
+	if got, ok := board.Task("MM-31"); !ok || got.Key != "MM-31" || got.Summary != "Open theirs" {
+		t.Errorf("Board.Task(MM-31) = %+v, %v, want the off-board child", got, ok)
+	}
+	if _, ok := board.Task("MM-32"); ok {
+		t.Error("Board.Task found a child of a done epic")
 	}
 }
 
@@ -2919,19 +2955,47 @@ func TestSectionOrder(t *testing.T) {
 	}
 }
 
+func TestIndexPlansSection(t *testing.T) {
+	board := NewBoard(testConfig(t))
+	board.snap = Snapshot{
+		Tasks: []Task{
+			{Key: "MM-1", Stage: StagePlanning, Plan: &Plan{Key: "MM-1"}},
+			{Key: "MM-2", Stage: StagePlanBacklog, Plan: &Plan{Key: "MM-2", Backlog: true}},
+			{Key: "MM-3", Stage: StageDone},
+		},
+		Updated: time.Now(),
+	}
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Host = "localhost"
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	newServer(board, "").ServeHTTP(rec, req)
+	page := rec.Body.String()
+	needs, plans, done := strings.Index(page, `id="needs-you"`), strings.Index(page, `id="plans"`), strings.Index(page, `id="done"`)
+	if needs < 0 || plans < needs || done < plans {
+		t.Fatalf("sections at %d, %d, %d; want Needs you, Plans, then Done", needs, plans, done)
+	}
+	if mm2 := strings.Index(page, `data-id="MM-2"`); mm2 < plans || mm2 > done {
+		t.Error("a backlog plan should be in Plans")
+	}
+	if !strings.Contains(page, `Plan <span class="meta">backlog</span>`) {
+		t.Error("a backlog plan's link should say so")
+	}
+}
+
 func TestIndexEpics(t *testing.T) {
 	cfg := testConfig(t)
 	board := NewBoard(cfg)
 	tasks := buildTasks(cfg, sources{
 		issues: map[string]JiraIssue{
 			"MM-10": {Key: "MM-10", Summary: "Big epic", Epic: true},
-			"MM-11": {Key: "MM-11", Summary: "My story", Parent: "MM-10", ParentSummary: "Big epic"},
+			"MM-11": {Key: "MM-11", Summary: "My story", Parent: "MM-10", ParentSummary: "Big epic", Priority: "High"},
 			"MM-12": {Key: "MM-12", Summary: "Orphan story", Parent: "MM-99", ParentSummary: "Someone's epic"},
 		},
 	}, time.Now())
 	board.snap = Snapshot{
 		Tasks:   tasks,
-		Epics:   buildEpics(cfg, tasks, map[string][]JiraIssue{"MM-10": {{Key: "MM-40", Summary: "Their story", Status: "Open", Assignee: "Jack"}}}),
+		Epics:   buildEpics(cfg, tasks, map[string][]JiraIssue{"MM-10": {{Key: "MM-40", Summary: "Their story", Status: "Open", Assignee: "Jack", Priority: "Highest"}}}),
 		Updated: time.Now(),
 	}
 	h := newServer(board, "")
@@ -2952,6 +3016,9 @@ func TestIndexEpics(t *testing.T) {
 		`data-goto="MM-11"`,
 		`Open, Jack`,
 		`href="#epics"`,
+		`<span class="prio prio-high" title="Priority: High">High</span>My story`,
+		`<span class="prio prio-top" title="Priority: Highest">Highest</span>Their story`,
+		`href="/term/MM-40?start=1"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("index is missing %s", want)
@@ -2962,8 +3029,11 @@ func TestIndexEpics(t *testing.T) {
 	if strings.Contains(notStarted, `data-id="MM-10"`) {
 		t.Error("an epic with no work of its own should not be in Not started")
 	}
-	if strings.Count(page, `data-id="MM-11"`) != 1 {
-		t.Error("an on-board child should have one full row")
+	if n := len(regexp.MustCompile(`<li class="task[^"]*" data-id="MM-11"`).FindAllString(page, -1)); n != 1 {
+		t.Errorf("an on-board child has %d full rows, want 1", n)
+	}
+	if n := strings.Count(page, `href="/term/MM-11?start=1"`); n != 2 {
+		t.Errorf("MM-11 has %d start buttons, want one in its row and one in its epic", n)
 	}
 	if viewer := get("192.0.2.1:1234"); !strings.Contains(viewer, `id="epic-MM-10"`) || strings.Contains(viewer, "data-highlight ") {
 		t.Error("a viewer should see the epics read-only")

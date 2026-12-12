@@ -17,6 +17,7 @@ type JiraIssue struct {
 	Parent        string
 	ParentSummary string
 	Assignee      string
+	Priority      string
 }
 
 const jiraEpicLevel = 1
@@ -48,6 +49,9 @@ type jiraIssueJSON struct {
 		Assignee *struct {
 			DisplayName string `json:"displayName"`
 		} `json:"assignee"`
+		Priority *struct {
+			Name string `json:"name"`
+		} `json:"priority"`
 	} `json:"fields"`
 }
 
@@ -68,6 +72,9 @@ func (j jiraIssueJSON) issue() JiraIssue {
 	if a := j.Fields.Assignee; a != nil {
 		is.Assignee = a.DisplayName
 	}
+	if p := j.Fields.Priority; p != nil && p.Name != "Unset" {
+		is.Priority = p.Name
+	}
 	return is
 }
 
@@ -76,7 +83,7 @@ const jiraTimeLayout = "2006-01-02T15:04:05.000-0700"
 // acli rejects parent as a search field, so parents come from jiraGet.
 func jiraSearch(ctx context.Context, jql string) ([]JiraIssue, error) {
 	out, err := runCmd(ctx, "", "acli", "jira", "workitem", "search",
-		"--jql", jql, "--fields", "key,summary,status,issuetype", "--paginate", "--json")
+		"--jql", jql, "--fields", "key,summary,status,issuetype,priority", "--paginate", "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +92,7 @@ func jiraSearch(ctx context.Context, jql string) ([]JiraIssue, error) {
 
 func jiraChildren(ctx context.Context, epic string) ([]JiraIssue, error) {
 	out, err := runCmd(ctx, "", "acli", "jira", "workitem", "search",
-		"--jql", "parent = "+epic+" ORDER BY updated DESC", "--fields", "key,summary,status,issuetype,assignee", "--paginate", "--json")
+		"--jql", "parent = "+epic+" ORDER BY updated DESC", "--fields", "key,summary,status,issuetype,assignee,priority", "--paginate", "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +114,7 @@ func decodeIssues(out []byte) ([]JiraIssue, error) {
 // jiraGet returns ok=false when the issue does not exist or is not visible to the user.
 func jiraGet(ctx context.Context, key string) (JiraIssue, bool, error) {
 	out, err := runCmd(ctx, "", "acli", "jira", "workitem", "view", key,
-		"--fields", "summary,status,updated,issuetype,parent,assignee", "--json")
+		"--fields", "summary,status,updated,issuetype,parent,assignee,priority", "--json")
 	if err != nil {
 		if isNotFound(err) {
 			return JiraIssue{}, false, nil

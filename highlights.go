@@ -103,5 +103,10 @@ func boardIDs(snap Snapshot) map[string]bool {
 	for _, p := range slices.Concat(snap.Reviews, snap.OtherPRs) {
 		ids[p.ID()] = true
 	}
+	for _, e := range snap.Epics {
+		for _, c := range e.Children {
+			ids[c.Key] = true
+		}
+	}
 	return ids
 }
