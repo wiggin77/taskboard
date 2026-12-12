@@ -96,7 +96,7 @@ const (
 	sectionOtherRepos = "Other repos"
 )
 
-var sectionOrder = []string{groupNeedsYou, sectionReviews, groupWaiting, groupInProgress, groupCleanup, groupEpics, groupNotStarted, sectionOtherRepos, groupDone}
+var sectionOrder = []string{groupNeedsYou, sectionReviews, groupWaiting, groupInProgress, groupCleanup, groupEpics, groupNotStarted, sectionOtherRepos, groupPlans, groupDone}
 
 type section struct {
 	Name   string
@@ -274,7 +274,8 @@ func newServer(board *Board, configPath string) http.Handler {
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.HandleFunc("GET /version", s.version)
 	mux.HandleFunc("GET /plan/{key}", s.plan)
-	mux.HandleFunc("POST /approve/{key}", s.approve)
+	mux.HandleFunc("POST /approve/{key}", s.planStatusHandler(planApproved))
+	mux.HandleFunc("POST /backlog/{key}", s.planStatusHandler(planBacklog))
 	mux.HandleFunc("POST /attach/{key}", s.attach)
 	mux.HandleFunc("POST /start/{key}", s.start)
 	mux.HandleFunc("POST /stop/{key}", s.stop)
@@ -465,36 +466,38 @@ func planHash(content []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// approve takes the hash of the plan the page showed, so a plan the agent rewrote since can't be approved unread.
-func (s *server) approve(w http.ResponseWriter, r *http.Request) {
-	_, t, release, ok := s.action(w, r)
-	if !ok {
-		return
-	}
-	defer release()
-	if t.Plan == nil {
-		http.Error(w, t.Key+" has no plan", http.StatusNotFound)
-		return
-	}
-	content, err := os.ReadFile(t.Plan.Path)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if planHash(content) != r.FormValue("hash") {
-		http.Error(w, "The plan has changed since this page loaded. Reload it and review it again.", http.StatusConflict)
-		return
-	}
-	if !planApproved(content) {
-		if err := os.WriteFile(t.Plan.Path, approvePlan(content), 0o644); err != nil {
+// planStatusHandler takes the hash of the plan the page showed, so a plan the agent rewrote since can't be approved unread.
+func (s *server) planStatusHandler(status string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, t, release, ok := s.action(w, r)
+		if !ok {
+			return
+		}
+		defer release()
+		if t.Plan == nil {
+			http.Error(w, t.Key+" has no plan", http.StatusNotFound)
+			return
+		}
+		content, err := os.ReadFile(t.Plan.Path)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if planHash(content) != r.FormValue("hash") {
+			http.Error(w, "The plan has changed since this page loaded. Reload it and review it again.", http.StatusConflict)
+			return
+		}
+		if planStatus(content) != status {
+			if err := os.WriteFile(t.Plan.Path, setPlanStatus(content, status), 0o644); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		ctx, cancel := actionContext()
+		defer cancel()
+		s.board.LocalChanged(ctx)
+		w.WriteHeader(http.StatusNoContent)
 	}
-	ctx, cancel := actionContext()
-	defer cancel()
-	s.board.LocalChanged(ctx)
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // The custom header forces a CORS preflight, which this server never answers, so other sites cannot trigger it.

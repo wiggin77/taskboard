@@ -32,6 +32,7 @@ type Plan struct {
 	RelPath  string
 	Branch   string
 	Approved bool
+	Backlog  bool
 	ModTime  time.Time
 }
 
@@ -142,13 +143,15 @@ func findPlans(cfg *Config, repo RepoConfig, wts []Worktree) ([]Plan, error) {
 			if err != nil {
 				return nil, err
 			}
+			status := planStatus(content)
 			plans = append(plans, Plan{
 				Key:      key,
 				Repo:     repo.Name,
 				Path:     p,
 				RelPath:  path.Join(filepath.ToSlash(repo.plansDir()), e.Name()),
 				Branch:   wt.Branch,
-				Approved: planApproved(content),
+				Approved: status == planApproved,
+				Backlog:  status == planBacklog,
 				ModTime:  info.ModTime(),
 			})
 		}
@@ -156,26 +159,32 @@ func findPlans(cfg *Config, repo RepoConfig, wts []Worktree) ([]Plan, error) {
 	return plans, nil
 }
 
-func planApproved(content []byte) bool {
+const (
+	planApproved = "approved"
+	planBacklog  = "backlog"
+)
+
+// planStatus returns the lowercased status field of the plan's front matter, or "" when there is none.
+func planStatus(content []byte) string {
 	sc := bufio.NewScanner(bytes.NewReader(content))
 	if !sc.Scan() || strings.TrimSpace(sc.Text()) != "---" {
-		return false
+		return ""
 	}
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "---" {
-			return false
+			return ""
 		}
 		k, v, ok := strings.Cut(line, ":")
 		if ok && strings.TrimSpace(k) == "status" {
-			return strings.EqualFold(strings.Trim(strings.TrimSpace(v), `"'`), "approved")
+			return strings.ToLower(strings.Trim(strings.TrimSpace(v), `"'`))
 		}
 	}
-	return false
+	return ""
 }
 
-// approvePlan sets status: approved in the plan's front matter, adding the field or the whole block when missing.
-func approvePlan(content []byte) []byte {
+// setPlanStatus sets status in the plan's front matter, adding the field or the whole block when missing.
+func setPlanStatus(content []byte, status string) []byte {
 	lines := strings.SplitAfter(string(content), "\n")
 	nl := "\n"
 	if strings.HasSuffix(lines[0], "\r\n") {
@@ -190,15 +199,15 @@ func approvePlan(content []byte) []byte {
 		}
 	}
 	if end == 0 {
-		return []byte("---" + nl + "status: approved" + nl + "---" + nl + string(content))
+		return []byte("---" + nl + "status: " + status + nl + "---" + nl + string(content))
 	}
 	for i := 1; i < end; i++ {
 		if k, _, ok := strings.Cut(lines[i], ":"); ok && strings.TrimSpace(k) == "status" {
-			lines[i] = k + ": approved" + nl
+			lines[i] = k + ": " + status + nl
 			return []byte(strings.Join(lines, ""))
 		}
 	}
-	return []byte(lines[0] + "status: approved" + nl + strings.Join(lines[1:], ""))
+	return []byte(lines[0] + "status: " + status + nl + strings.Join(lines[1:], ""))
 }
 
 // listWindows returns every tmux window once, skipping the linked sessions taskboard attaches through;
