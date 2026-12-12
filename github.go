@@ -436,8 +436,8 @@ func prSearches(cfg *Config, now time.Time) []prSearch {
 	if repos := cfg.issueRepoQualifiers(); repos != "" {
 		closed := " closed:>=" + now.AddDate(0, 0, -cfg.DoneDays).Format("2006-01-02")
 		searches = append(searches,
-			prSearch{"is:issue is:open assignee:@me " + repos, searchMax, issueKind},
-			prSearch{"is:issue is:closed assignee:@me " + repos + closed, searchMax, issueKind},
+			prSearch{"is:issue is:open " + cfg.issueQuery() + " " + repos, searchMax, issueKind},
+			prSearch{"is:issue is:closed " + cfg.issueQuery() + " " + repos + closed, searchMax, issueKind},
 		)
 	}
 	return searches

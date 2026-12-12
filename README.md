@@ -50,7 +50,7 @@ Everything is joined on the ticket key, which is any Jira key in one of your `pr
 
 | Source | Where the key must appear |
 |---|---|
-| Ticket | Jira tickets returned by `jira.jql` and GitHub issues assigned to you in repos with an `issue_key`, plus any key found below |
+| Ticket | Jira tickets returned by `jira.jql` and GitHub issues matching `github.issue_query` in repos with an `issue_key`, plus any key found below |
 | PR | Branch name, or PR title as a fallback, or else a GitHub issue the PR closes. A PR without a key becomes its own task, shown as `repo#number` |
 | Worktree | Branch name |
 | Plan | File name in the repo's `plans_dir`, e.g. `plans/MM-1234.md` or `plans/2026-10-07-MM-1234-history-sync.md` |
@@ -66,7 +66,7 @@ For a repo that tracks its work in GitHub issues, give it an `issue_key` in `rep
 {"name": "wiggin77/taskboard", "path": "~/src/taskboard", "issue_key": "TB"}
 ```
 
-Issue #42 in that repo then has the key `TB-42`, and works like a Jira key: name the branch `TB-42-fix-login`, the plan `plans/TB-42.md`, and so on. Open issues assigned to you become tasks, and issues closed in the last `done_days` days count as done. A PR that closes an issue (`Fixes #42` in its description) joins that issue's row even when its branch doesn't name the key. The key can't be one of your `project_keys`, and each repo needs its own.
+Issue #42 in that repo then has the key `TB-42`, and works like a Jira key: name the branch `TB-42-fix-login`, the plan `plans/TB-42.md`, and so on. Open issues assigned to you become tasks, and issues closed in the last `done_days` days count as done. To pick other issues, set `github.issue_query` (Issue search in Settings) to GitHub search terms such as `involves:@me` or `assignee:@me label:taskboard`; taskboard adds the open or closed state, the repos and the date window, so the query can't use `is:`, `state:`, `type:`, `repo:` or `closed:`. An issue must match every term: this search has no `OR` between qualifiers. An issue outside the query still gets a row once a branch, window or PR names its key. A PR that closes an issue (`Fixes #42` in its description) joins that issue's row even when its branch doesn't name the key. The key can't be one of your `project_keys`, and each repo needs its own.
 
 ### Plans
 

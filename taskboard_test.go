@@ -2569,7 +2569,7 @@ func TestDefaultsAreNotSaved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.jql() != defaultJQL || cfg.tmuxSession() != "taskboard" || cfg.agent(false) != "claude" || cfg.Repos[0].plansDir() != "plans" {
+	if cfg.jql() != defaultJQL || cfg.issueQuery() != defaultIssueQuery || cfg.tmuxSession() != "taskboard" || cfg.agent(false) != "claude" || cfg.Repos[0].plansDir() != "plans" {
 		t.Errorf("defaults not applied: jql %q, session %q, agent %q, plans %q", cfg.jql(), cfg.tmuxSession(), cfg.agent(false), cfg.Repos[0].plansDir())
 	}
 	path := filepath.Join(t.TempDir(), "taskboard.json")
@@ -2577,7 +2577,7 @@ func TestDefaultsAreNotSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(path)
-	for _, def := range []string{"claude", `"taskboard"`, `"plans"`, "statusCategory", "done_jql"} {
+	for _, def := range []string{"claude", `"taskboard"`, `"plans"`, "statusCategory", "done_jql", "@me", "github"} {
 		if strings.Contains(string(raw), def) {
 			t.Errorf("saved config contains the default %s; defaults belong in placeholders:\n%s", def, raw)
 		}
@@ -3196,6 +3196,16 @@ func TestIssueKeyConfig(t *testing.T) {
 			t.Errorf("%s: error = %v, want one naming the repo", bad, err)
 		}
 	}
+	for _, bad := range []string{"is:open", "assignee:@me repo:a/c", "-is:pr", "label:x (state:closed)", "Closed:>2026-01-01", "type:issue"} {
+		if _, err := parseConfig([]byte(`{` + base + `[{"name":"a/b"}],"github":{"issue_query":"` + bad + `"}}`)); err == nil || !strings.Contains(err.Error(), "github.issue_query") {
+			t.Errorf("issue_query %q: error = %v, want one naming github.issue_query", bad, err)
+		}
+	}
+	for _, ok := range []string{"involves:@me", "label:is:great", "author:@me sort:updated"} {
+		if _, err := parseConfig([]byte(`{` + base + `[{"name":"a/b"}],"github":{"issue_query":"` + ok + `"}}`)); err != nil {
+			t.Errorf("issue_query %q: %v", ok, err)
+		}
+	}
 }
 
 func TestIssueSearches(t *testing.T) {
@@ -3212,6 +3222,14 @@ func TestIssueSearches(t *testing.T) {
 	}
 	if got := searches[searchIssuesClosed].query; got != "is:issue is:closed assignee:@me repo:wiggin77/taskboard closed:>=2026-11-11" {
 		t.Errorf("closed issue search = %q", got)
+	}
+	cfg := issueConfig(t)
+	cfg.GitHub.IssueQuery = "  involves:@me label:mine "
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got := prSearches(cfg, now)[searchIssuesOpen].query; got != "is:issue is:open involves:@me label:mine repo:wiggin77/taskboard" {
+		t.Errorf("open issue search with github.issue_query = %q", got)
 	}
 	query, _ := searchQuery(searches, []pageRequest{{search: searchIssuesOpen, first: 100}})
 	if !strings.Contains(query, "fragment issue on Issue {") || strings.Contains(query, "on PullRequest") {

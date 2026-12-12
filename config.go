@@ -52,9 +52,14 @@ const (
 const (
 	defaultJQL     = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
 	defaultDoneJQL = "assignee = currentUser()"
+
+	defaultIssueQuery = "assignee:@me"
 )
 
 var orderByRE = regexp.MustCompile(`(?i)\border\s+by\b`)
+
+// The issue searches add these qualifiers themselves, and a repo: in the query would widen the search to other repos.
+var issueQualifierRE = regexp.MustCompile(`(?i)(?:^|[\s(])-?(is|state|type|repo|closed):`)
 
 type JiraConfig struct {
 	BaseURL string `json:"base_url"`
@@ -65,11 +70,12 @@ type JiraConfig struct {
 type GitHubConfig struct {
 	Organizations         []string `json:"organizations,omitempty"`
 	IgnoreAssignedAuthors []string `json:"ignore_assigned_authors,omitempty"`
+	IssueQuery            string   `json:"issue_query,omitempty"`
 }
 
 // IsZero lets omitzero drop an empty github block, including one loaded with an empty organizations list.
 func (g GitHubConfig) IsZero() bool {
-	return len(g.Organizations) == 0 && len(g.IgnoreAssignedAuthors) == 0
+	return len(g.Organizations) == 0 && len(g.IgnoreAssignedAuthors) == 0 && g.IssueQuery == ""
 }
 
 type RepoConfig struct {
@@ -267,6 +273,10 @@ func (c *Config) validate() error {
 		}
 		c.GitHub.IgnoreAssignedAuthors[i] = login
 	}
+	c.GitHub.IssueQuery = strings.TrimSpace(c.GitHub.IssueQuery)
+	if m := issueQualifierRE.FindStringSubmatch(c.GitHub.IssueQuery); m != nil {
+		return fmt.Errorf("github.issue_query cannot use %s:, since taskboard adds the state, type and repos itself", strings.ToLower(m[1]))
+	}
 	for i, serial := range c.RevokedCerts {
 		c.RevokedCerts[i] = normalizeSerial(serial)
 	}
@@ -416,6 +426,13 @@ func (c *Config) assignedSearch() string {
 		q += " -author:" + login
 	}
 	return q
+}
+
+func (c *Config) issueQuery() string {
+	if c.GitHub.IssueQuery == "" {
+		return defaultIssueQuery
+	}
+	return c.GitHub.IssueQuery
 }
 
 func (c *Config) tmuxSession() string {
