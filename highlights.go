@@ -108,5 +108,10 @@ func boardIDs(snap Snapshot) map[string]bool {
 			ids[w.Name] = true
 		}
 	}
+	for _, e := range snap.Epics {
+		for _, c := range e.Children {
+			ids[c.Key] = true
+		}
+	}
 	return ids
 }
