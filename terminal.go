@@ -120,17 +120,14 @@ func (s *server) termSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer closeLinked(linked)
 
-	cmd := exec.Command("tmux", "attach-session", "-t", "="+linked)
-	cmd.Env = append(withoutEnv(os.Environ(), "TMUX"), "TERM=xterm-256color")
-	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
+	f, stop, err := attachPTY(linked)
 	if err != nil {
 		conn.Close(websocket.StatusInternalError, truncate(err.Error(), 120))
 		return
 	}
 	defer func() {
 		f.Close()
-		cmd.Process.Kill()
-		cmd.Wait()
+		stop()
 	}()
 
 	// Hidden tabs run xterm.js's parser about once a minute, so output piles up for minutes of catch-up.
@@ -186,6 +183,20 @@ func (s *server) termSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// attachPTY is replaced in tests, which never run real commands.
+var attachPTY = func(linked string) (*os.File, func(), error) {
+	cmd := exec.Command("tmux", "attach-session", "-t", "="+linked)
+	cmd.Env = append(withoutEnv(os.Environ(), "TMUX"), "TERM=xterm-256color")
+	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
+	if err != nil {
+		return nil, nil, err
+	}
+	return f, func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}, nil
 }
 
 // attachEnded tells a detach, where the window keeps running, from the window itself closing, which the

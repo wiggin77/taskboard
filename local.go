@@ -68,6 +68,13 @@ func runCmd(ctx context.Context, dir, name string, args ...string) ([]byte, erro
 // runCmdOutput also returns what a failing command printed, for commands such as gh api graphql that
 // print partial results and still exit non-zero.
 func runCmdOutput(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+	return runCommand(ctx, dir, name, args...)
+}
+
+// runCommand is replaced in tests, which never run real commands.
+var runCommand = execCommand
+
+func execCommand(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = commandWaitDelay

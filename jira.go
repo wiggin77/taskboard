@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -128,7 +131,14 @@ func jiraGet(ctx context.Context, key string) (Ticket, bool, error) {
 	return raw.issue(), true, nil
 }
 
+// acli's errors can quote the key, so a 404 inside a key such as MM-4040 must not count as one.
+var notFoundCode = regexp.MustCompile(`(^|[^\w-])404([^\w-]|$)`)
+
+// isNotFound is false for a missing acli, whose "executable file not found" would otherwise mark every issue missing.
 func isNotFound(err error) bool {
+	if errors.Is(err, exec.ErrNotFound) {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "404")
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist") || notFoundCode.MatchString(msg)
 }
