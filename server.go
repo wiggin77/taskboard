@@ -602,8 +602,16 @@ func runAttach(cfg *Config, target string) error {
 	}
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Env = withoutEnv(os.Environ(), "TMUX")
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
 		closeLinked(linked)
+		return err
+	}
+	return nil
+}
+
+// startCommand is replaced in tests, which never run real commands.
+var startCommand = func(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
 		return err
 	}
 	go cmd.Wait()
