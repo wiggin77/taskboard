@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 {{template "theme"}}
 {{template "phone"}}
-<title>{{.ID}}{{with .Title}} · {{.}}{{end}}</title>
+<title>{{or .ID "New session"}}{{with .Title}} · {{.}}{{end}}</title>
 <link rel="icon" href="/static/terminal.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/xterm.css">
 <style>
@@ -49,7 +49,7 @@ body{max-width:none;margin:0;padding:0;background:#0F1318;overflow:hidden}
 <script src="/static/xterm.js"></script>
 <script src="/static/addon-fit.js"></script>
 <script>
-const id = {{.ID}};
+let id = {{.ID}};
 const startURL = {{.StartURL}};
 const statusBox = document.getElementById("status");
 const startButton = document.getElementById("start");
@@ -203,28 +203,35 @@ function connect() {
   };
   ws.onmessage = e => term.write(new Uint8Array(e.data));
   ws.onclose = e => {
-    if (e.code === 4404) return status(id + " has no session.", { start: e.reason === "resume" ? "Resume" : "Start" });
-    if (e.code === 1000 && e.reason === "ended") return status("The session ended.", { start: "Resume" });
+    if (e.code === 4404) return status(id + " has no session.", { start: startURL && (e.reason === "resume" ? "Resume" : "Start") });
+    if (e.code === 1000 && e.reason === "ended") return status("The session ended.", { start: startURL && "Resume" });
     if (e.code === 1000 && e.reason === "detached") return status("Detached.", { canReconnect: true });
     status("Disconnected" + (e.reason ? ": " + e.reason : "."), { canReconnect: true });
   };
 }
 
 async function start() {
-  status("Starting " + id);
+  const what = id || {{.Title}};
+  status("Starting " + what);
   let r = await post(startURL);
   if (needsAnswer(r)) {
     status("");
-    const data = await askNewBranch(id, r.body);
+    const data = await askStart(what, r.body);
     if (!data) return status("Not started.", { start: "Start" });
-    status("Starting " + id);
+    status("Starting " + what);
     r = await post(startURL, data);
   }
   if (!r.ok) {
     status("Not started.", { start: "Start" });
-    return showError("Could not start " + id, typeof r.body === "string" ? r.body : "");
+    return showError("Could not start " + what, typeof r.body === "string" ? r.body : "");
   }
-  history.replaceState(null, "", location.pathname);
+  if (!id) {
+    id = r.body.id;
+    document.title = id + " · " + {{.Title}};
+    history.replaceState(null, "", "/term/" + encodeURIComponent(id));
+  } else {
+    history.replaceState(null, "", location.pathname);
+  }
   connect();
 }
 

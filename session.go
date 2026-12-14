@@ -352,6 +352,7 @@ func openWindow(ctx context.Context, cfg *Config, key, dir, command string) (str
 const (
 	linkedMark  = "@taskboard"
 	linkedGrace = 2 * time.Minute
+	repoMark    = "@taskboard_repo"
 )
 
 // openLinked creates a linked session showing target's window for one terminal to attach to. A detached
@@ -693,11 +694,11 @@ func startReview(ctx context.Context, cfg *Config, l PRLink) (string, error) {
 			return "", err
 		}
 	}
-	return openWindow(ctx, cfg, name, dir, reviewCommand(cfg, resume && canResume(cfg, dir)))
+	return openWindow(ctx, cfg, name, dir, keylessCommand(cfg, resume && canResume(cfg, dir)))
 }
 
-// Reviews have no ticket, so {key} is dropped; the user types the review prompt themselves.
-func reviewCommand(cfg *Config, resume bool) string {
+// Reviews and repo sessions have no ticket, so {key} is dropped; the user types the prompt themselves.
+func keylessCommand(cfg *Config, resume bool) string {
 	return strings.ReplaceAll(cfg.agent(resume), "{key}", "")
 }
 
@@ -731,4 +732,73 @@ func cleanupReview(ctx context.Context, cfg *Config, l PRLink, force bool) (Remo
 	}
 	_, err = runCmd(ctx, r.Dir(), "git", "update-ref", "-d", reviewRef(r, l.Number))
 	return rm, err
+}
+
+// repoSession plans a repo session's worktree and returns its window name. Names a ticket or review would
+// claim are refused, since the board would join the window to that row instead.
+func repoSession(cfg *Config, r RepoConfig, name string) (StartPlan, string, error) {
+	if name == "" {
+		return StartPlan{}, "", errors.New("a name is required")
+	}
+	if len(name) > maxBranchLen {
+		return StartPlan{}, "", fmt.Errorf("the name must be at most %d characters", maxBranchLen)
+	}
+	for i, c := range name {
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || i > 0 && strings.ContainsRune("._-", c)) {
+			return StartPlan{}, "", fmt.Errorf("invalid name %q: use letters, digits, '.', '_' and '-', starting with a letter or digit", name)
+		}
+	}
+	if key := cfg.findKey(name); key != "" {
+		return StartPlan{}, "", fmt.Errorf("the name contains %s; start it from that ticket's row instead", key)
+	}
+	window := checkoutName(r) + "-" + name
+	if _, ok := parseReviewName(r, window); ok {
+		return StartPlan{}, "", fmt.Errorf("%s is the name of a PR review session; choose another", window)
+	}
+	return StartPlan{Mode: StartNew, Repo: r.Name, Path: worktreePath(cfg, r, name), Branch: name}, window, nil
+}
+
+func repoSessionName(now time.Time) string { return "wip-" + now.Format("0102-1504") }
+
+func startRepoSession(ctx context.Context, cfg *Config, p StartPlan, window string) (string, error) {
+	if err := createWorktree(ctx, cfg, p); err != nil {
+		return "", err
+	}
+	target, err := openWindow(ctx, cfg, window, p.Path, keylessCommand(cfg, false))
+	if target == "" {
+		return "", err
+	}
+	if _, merr := runCmd(ctx, "", "tmux", "set-option", "-w", "-t", target, repoMark, p.Repo); merr != nil && err == nil {
+		err = merr
+	}
+	return target, err
+}
+
+type RepoRow struct {
+	Name     string
+	Checkout string
+	Windows  []Session
+}
+
+func repoRows(cfg *Config, windows []Session) []RepoRow {
+	var rows []RepoRow
+	for _, r := range localRepos(cfg) {
+		row := RepoRow{Name: r.Name, Checkout: checkoutName(r)}
+		for _, w := range windows {
+			if w.Repo != "" && strings.EqualFold(w.Repo, r.Name) {
+				row.Windows = append(row.Windows, w)
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func liveRepoWindow(ctx context.Context, cfg *Config, name string) (Session, bool) {
+	for _, w := range listWindows(ctx, cfg) {
+		if w.Repo != "" && w.Name == name {
+			return w, true
+		}
+	}
+	return Session{}, false
 }
