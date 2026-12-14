@@ -30,13 +30,13 @@ type Snapshot struct {
 type Board struct {
 	cfg atomic.Pointer[Config]
 
-	doneIssues    map[string]JiraIssue
+	doneIssues    map[string]Ticket
 	missingIssues map[string]bool
-	unlistedOpen  map[string]JiraIssue
+	unlistedOpen  map[string]Ticket
 	cachesReset   time.Time
 
 	jiraDetails  map[string]jiraDetail
-	children     map[string][]JiraIssue
+	children     map[string][]Ticket
 	retryViews   map[string]bool
 	retryEpics   map[string]bool
 	updatedCheck time.Time
@@ -67,11 +67,11 @@ const (
 
 func NewBoard(cfg *Config) *Board {
 	b := &Board{
-		doneIssues:    map[string]JiraIssue{},
+		doneIssues:    map[string]Ticket{},
 		missingIssues: map[string]bool{},
-		unlistedOpen:  map[string]JiraIssue{},
+		unlistedOpen:  map[string]Ticket{},
 		jiraDetails:   map[string]jiraDetail{},
-		children:      map[string][]JiraIssue{},
+		children:      map[string][]Ticket{},
 		retryViews:    map[string]bool{},
 		retryEpics:    map[string]bool{},
 		cachesReset:   time.Now(),
@@ -240,10 +240,10 @@ func (b *Board) waitForRefresh(ctx context.Context) bool {
 // session action can rebuild the board on top of it without waiting for another refresh.
 type fetched struct {
 	cfg      *Config
-	issues   map[string]JiraIssue
+	issues   map[string]Ticket
 	resolved map[string]bool
 	missing  map[string]bool
-	children map[string][]JiraIssue
+	children map[string][]Ticket
 	jiraAt   time.Time
 	github   ghData
 	started  time.Time
@@ -254,6 +254,12 @@ type fetched struct {
 	views    map[string]PRLink
 	errs     []string
 	updated  time.Time
+
+	// GitHub issues, kept apart from issues so the Jira code never sees their keys.
+	ghTickets  map[string]Ticket
+	ghResolved map[string]bool
+	ghViews    map[string]Ticket
+	ghMissing  map[string]bool
 }
 
 type localState struct {
@@ -280,8 +286,8 @@ func (b *Board) refresh(ctx context.Context) {
 	started := time.Now()
 	var (
 		wg       sync.WaitGroup
-		issues   []JiraIssue
-		resolved []JiraIssue
+		issues   []Ticket
+		resolved []Ticket
 		jiraErr  error
 		loc      localState
 		ghd      ghData
@@ -313,7 +319,7 @@ func (b *Board) refresh(ctx context.Context) {
 	now := time.Now()
 	r := &fetched{
 		cfg:      cfg,
-		issues:   map[string]JiraIssue{},
+		issues:   map[string]Ticket{},
 		resolved: map[string]bool{},
 		jiraAt:   now,
 		github:   ghd,
@@ -323,6 +329,11 @@ func (b *Board) refresh(ctx context.Context) {
 		otherPRs: gh.others,
 		views:    map[string]PRLink{},
 		errs:     ghErrs,
+
+		ghTickets:  gh.tickets,
+		ghResolved: gh.resolved,
+		ghViews:    map[string]Ticket{},
+		ghMissing:  map[string]bool{},
 	}
 	if ghNotice != "" {
 		r.notices = append(r.notices, ghNotice)
@@ -330,7 +341,7 @@ func (b *Board) refresh(ctx context.Context) {
 	if jiraErr != nil {
 		r.issues, r.resolved, r.jiraAt = maps.Clone(prev.issues), maps.Clone(prev.resolved), prev.jiraAt
 		if r.issues == nil {
-			r.issues, r.resolved = map[string]JiraIssue{}, map[string]bool{}
+			r.issues, r.resolved = map[string]Ticket{}, map[string]bool{}
 		}
 		r.errs = append(r.errs, "Jira search: "+jiraErr.Error())
 	}
@@ -343,8 +354,14 @@ func (b *Board) refresh(ctx context.Context) {
 		r.resolved[is.Key] = true
 	}
 
-	var recheck, view []string
+	var recheck, view, ghKeys []string
 	for _, key := range b.unknownKeys(sources{issues: r.issues, prs: r.prs, worktrees: loc.worktrees, sessions: ticketSessions(loc.windows)}) {
+		if _, _, ok := cfg.issueRepo(key); ok {
+			if _, found := r.ghTickets[key]; !found {
+				ghKeys = append(ghKeys, key)
+			}
+			continue
+		}
 		done, isDone := b.doneIssues[key]
 		open, isOpen := b.unlistedOpen[key]
 		switch {
@@ -377,22 +394,39 @@ func (b *Board) refresh(ctx context.Context) {
 	}()
 
 	_, leftovers := attachReviews(cfg, reviews, loc.worktrees, loc.windows)
-	if len(leftovers) > 0 {
-		var gone map[string]bool
+	if len(leftovers) > 0 || len(ghKeys) > 0 {
+		var v ghViews
 		if !time.Now().Before(b.ghPause.until) {
 			var err error
-			if r.views, gone, err = viewPRs(ctx, ghGraphQL, cfg, leftovers); err != nil {
-				r.errs = append(r.errs, "GitHub review checkouts: "+err.Error())
+			if v, err = viewGitHub(ctx, ghGraphQL, cfg, leftovers, ghKeys); err != nil {
+				r.errs = append(r.errs, "GitHub lookups: "+err.Error())
 				if isRateLimited(err) {
 					b.pauseAfter(ctx, err, ghRate{}, time.Now())
 					r.notices = []string{b.ghPause.notice()}
 				}
 			}
 		}
+		if v.prs != nil {
+			r.views = v.prs
+		}
 		for _, l := range leftovers {
-			if _, ok := r.views[l.URL]; !ok && !gone[l.URL] {
-				if v, ok := prev.views[l.URL]; ok {
-					r.views[l.URL] = v
+			if _, ok := r.views[l.URL]; !ok && !v.gonePRs[l.URL] {
+				if pv, ok := prev.views[l.URL]; ok {
+					r.views[l.URL] = pv
+				}
+			}
+		}
+		for _, key := range ghKeys {
+			switch is, ok := v.tickets[key]; {
+			case ok:
+				r.ghViews[key] = is
+			case v.missing[key]:
+				r.ghMissing[key] = true
+			default:
+				if pv, ok := prev.ghViews[key]; ok {
+					r.ghViews[key] = pv
+				} else if prev.ghMissing[key] {
+					r.ghMissing[key] = true
 				}
 			}
 		}
@@ -442,8 +476,8 @@ func (b *Board) compose(ctx context.Context, r *fetched, loc *localState, gen ui
 		loc = &l
 	}
 
-	s := sources{issues: r.issues, resolved: r.resolved, missing: r.missing, prs: r.prs,
-		worktrees: loc.worktrees, plans: loc.plans, sessions: ticketSessions(loc.windows)}
+	s := sources{issues: union(r.issues, r.ghViews, r.ghTickets), resolved: union(r.resolved, r.ghResolved), missing: union(r.missing, r.ghMissing),
+		prs: r.prs, worktrees: loc.worktrees, plans: loc.plans, sessions: ticketSessions(loc.windows)}
 	tasks := buildTasks(r.cfg, s, time.Now())
 	reviews, leftovers := attachReviews(r.cfg, r.reviews, loc.worktrees, loc.windows)
 	reviews = withoutTaskPRs(reviews, tasks, r.github.login)
@@ -471,7 +505,7 @@ func (b *Board) compose(ctx context.Context, r *fetched, loc *localState, gen ui
 }
 
 // searchUnlisted returns the keys it didn't get back, such as moved or deleted issues, so they can be viewed one by one.
-func (b *Board) searchUnlisted(ctx context.Context, issues map[string]JiraIssue, keys []string) []string {
+func (b *Board) searchUnlisted(ctx context.Context, issues map[string]Ticket, keys []string) []string {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -479,7 +513,7 @@ func (b *Board) searchUnlisted(ctx context.Context, issues map[string]JiraIssue,
 	if err != nil {
 		return keys
 	}
-	got := map[string]JiraIssue{}
+	got := map[string]Ticket{}
 	for _, is := range found {
 		got[is.Key] = is
 	}
@@ -492,7 +526,7 @@ func (b *Board) searchUnlisted(ctx context.Context, issues map[string]JiraIssue,
 	})
 }
 
-func (b *Board) keepUnlisted(issues map[string]JiraIssue, key string, is JiraIssue) {
+func (b *Board) keepUnlisted(issues map[string]Ticket, key string, is Ticket) {
 	issues[key] = is
 	if is.Done {
 		b.doneIssues[key] = is
@@ -553,7 +587,7 @@ type jiraDetail struct {
 	ParentSummary string
 }
 
-func detailOf(is JiraIssue) jiraDetail {
+func detailOf(is Ticket) jiraDetail {
 	return jiraDetail{Updated: is.Updated, Parent: is.Parent, ParentSummary: is.ParentSummary}
 }
 
@@ -561,7 +595,7 @@ const fullCheckEvery = time.Hour
 
 // acli search cannot return the updated or parent fields, so they come from one view per issue. Deleted issues
 // never show up in the search for changes, so with full every open epic's children are searched again.
-func (b *Board) updateJira(ctx context.Context, issues, prevIssues map[string]JiraIssue, recheck, view []string, full bool) (map[string][]JiraIssue, []string) {
+func (b *Board) updateJira(ctx context.Context, issues, prevIssues map[string]Ticket, recheck, view []string, full bool) (map[string][]Ticket, []string) {
 	checked := time.Now()
 	if b.updatedCheck.IsZero() {
 		b.updatedCheck = checked
@@ -611,7 +645,7 @@ func (b *Board) updateJira(ctx context.Context, issues, prevIssues map[string]Ji
 	maps.Copy(lookup, changed)
 
 	keys := slices.Sorted(maps.Keys(lookup))
-	got := make([]JiraIssue, len(keys))
+	got := make([]Ticket, len(keys))
 	ok := make([]bool, len(keys))
 	getErrs := make([]error, len(keys))
 	sem := make(chan struct{}, 8)
@@ -716,15 +750,24 @@ func changedJQL(keys, epics []string, mins int) string {
 
 // moveChild puts a changed issue first under the epic it now belongs to, as the most recently updated. It
 // never changes a list in place, since earlier refreshes' data shares them.
-func moveChild(children map[string][]JiraIssue, key string, is JiraIssue, found bool) {
+func moveChild(children map[string][]Ticket, key string, is Ticket, found bool) {
 	for epic, kids := range children {
-		if i := slices.IndexFunc(kids, func(c JiraIssue) bool { return c.Key == key }); i >= 0 {
+		if i := slices.IndexFunc(kids, func(c Ticket) bool { return c.Key == key }); i >= 0 {
 			children[epic] = slices.Delete(slices.Clone(kids), i, i+1)
 		}
 	}
 	if kids, cached := children[is.Parent]; found && cached {
-		children[is.Parent] = slices.Concat([]JiraIssue{is}, kids)
+		children[is.Parent] = slices.Concat([]Ticket{is}, kids)
 	}
+}
+
+// union never returns one of its arguments, since fetched data is shared and never modified.
+func union[V any](ms ...map[string]V) map[string]V {
+	u := map[string]V{}
+	for _, m := range ms {
+		maps.Copy(u, m)
+	}
+	return u
 }
 
 func setOf(keys []string) map[string]bool {
@@ -735,7 +778,7 @@ func setOf(keys []string) map[string]bool {
 	return set
 }
 
-func (b *Board) applyJiraDetails(issues map[string]JiraIssue) {
+func (b *Board) applyJiraDetails(issues map[string]Ticket) {
 	for key, is := range issues {
 		d, ok := b.jiraDetails[key]
 		if !ok || !is.Updated.IsZero() {
@@ -746,8 +789,8 @@ func (b *Board) applyJiraDetails(issues map[string]JiraIssue) {
 	}
 }
 
-func epicChildren(ctx context.Context, epics []string) (map[string][]JiraIssue, []string) {
-	found := make([][]JiraIssue, len(epics))
+func epicChildren(ctx context.Context, epics []string) (map[string][]Ticket, []string) {
+	found := make([][]Ticket, len(epics))
 	errs := make([]error, len(epics))
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
@@ -759,7 +802,7 @@ func epicChildren(ctx context.Context, epics []string) (map[string][]JiraIssue, 
 		})
 	}
 	wg.Wait()
-	children := map[string][]JiraIssue{}
+	children := map[string][]Ticket{}
 	var msgs []string
 	for i, key := range epics {
 		if errs[i] != nil {

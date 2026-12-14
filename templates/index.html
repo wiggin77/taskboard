@@ -201,7 +201,7 @@ a:hover{text-decoration:underline}
 {{end}}
 
 {{if and (not .Sections) (not .Updated.IsZero)}}
-<p class="empty">No tasks yet. Check jira.jql, project_keys and repos in your config.</p>
+<p class="empty">No tasks yet. Check jira.jql, project_keys and repos (with their issue_key) in your config.</p>
 {{end}}
 
 <section id="highlighted" hidden>
@@ -220,13 +220,13 @@ a:hover{text-decoration:underline}
     <ul class="tasks">
     {{template "taskrow" (row .Task $)}}
     {{range .Children}}
-      <li class="child{{if .OnBoard}} tone-{{.Tone}}{{end}}{{if .JiraDone}} child-done{{end}}{{if index $.Highlighted .Key}} highlighted{{end}}" data-id="{{.Key}}">
+      <li class="child{{if .OnBoard}} tone-{{.Tone}}{{end}}{{if .TicketDone}} child-done{{end}}{{if index $.Highlighted .Key}} highlighted{{end}}" data-id="{{.Key}}">
         {{if $.CanAct}}{{template "highlightbutton" (index $.Highlighted .Key)}}{{end}}
-        {{if .OnBoard}}<a class="key" href="#" data-goto="{{.Key}}" title="Go to its row">{{.Key}}</a>{{else}}<a class="key" href="{{.JiraURL}}" target="{{.JiraURL}}" data-tab data-group="{{.Key}}" title="Open in Jira">{{.Key}}</a>{{end}}
+        {{if .OnBoard}}<a class="key" href="#" data-goto="{{.Key}}" title="Go to its row">{{.Key}}</a>{{else}}<a class="key" href="{{.TicketURL}}" target="{{.TicketURL}}" data-tab data-group="{{.Key}}" title="Open in {{.Tracker}}">{{.Key}}</a>{{end}}
         <span class="child-summary">{{template "priority" .Task}}{{.Summary}}</span>
-        {{if .OnBoard}}<span class="stage">{{.StageLabel}}</span>{{else}}<span class="meta">{{.JiraStatus}}, {{or .Assignee "unassigned"}}</span>{{end}}
+        {{if .OnBoard}}<span class="stage">{{.StageLabel}}</span>{{else}}<span class="meta">{{.TicketStatus}}, {{or .Assignee "unassigned"}}</span>{{end}}
         <div class="links">
-          <a href="{{.JiraURL}}" target="{{.JiraURL}}" data-tab data-group="{{.Key}}">Jira</a>
+          <a href="{{.TicketURL}}" target="{{.TicketURL}}" data-tab data-group="{{.Key}}">{{.Tracker}}</a>
           {{template "controls" (taskControls .Task $)}}
         </div>
       </li>
@@ -544,7 +544,7 @@ taskboardExtension.onInstalled(state => {
         </ol>
       </div>
       <div class="links">
-        {{if not .NoTicket}}<a href="{{.JiraURL}}" target="{{.JiraURL}}" data-tab data-group="{{.Key}}">Jira{{with .JiraStatus}} <span class="meta">{{.}}</span>{{end}}{{if .JiraMissing}} <span class="meta">not found</span>{{end}}</a>{{end}}
+        {{if not .NoTicket}}<a href="{{.TicketURL}}" target="{{.TicketURL}}" data-tab data-group="{{.Key}}">{{.Tracker}}{{with .TicketStatus}} <span class="meta">{{.}}</span>{{end}}{{if .TicketMissing}} <span class="meta">not found</span>{{end}}</a>{{end}}
         {{if .Parent}}{{if index $p.EpicGroups .Parent}}<a href="#epic-{{.Parent}}" data-to-epic="{{.Parent}}" title="{{.ParentSummary}}">epic {{.Parent}}</a>{{else}}<a href="{{.ParentURL}}" target="{{.ParentURL}}" data-tab data-group="{{.Parent}}" title="{{.ParentSummary}}">epic {{.Parent}}</a>{{end}}{{end}}
         {{with .PR}}<a href="{{.URL}}" target="{{.URL}}" data-tab data-group="{{$.Key}}">PR #{{.Number}}{{with .CI.String}} <span class="meta">{{.}}</span>{{end}}</a>{{end}}
         {{with .Worktree}}<span class="meta" title="{{.Path}}">worktree {{.Dir}}</span>{{end}}
@@ -554,7 +554,7 @@ taskboardExtension.onInstalled(state => {
     </li>
 {{end}}
 
-{{define "priority"}}{{if and .Priority (not .JiraDone)}}<span class="prio {{.PriorityClass}}" title="Priority: {{.Priority}}">{{.Priority}}</span>{{end}}{{end}}
+{{define "priority"}}{{if and .Priority (not .TicketDone)}}<span class="prio {{.PriorityClass}}" title="Priority: {{.Priority}}">{{.Priority}}</span>{{end}}{{end}}
 
 {{define "marks"}}<svg class="ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><svg class="wait" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>{{end}}
 

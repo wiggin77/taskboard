@@ -17,7 +17,7 @@ const (
 	StageReviewRequested
 	StageReadyToMerge
 	StagePlanning
-	StageMergedJiraPending
+	StageMergedTicketOpen
 	StageAwaitingChanges
 	StageInReview
 	StageCoding
@@ -35,19 +35,19 @@ type stageMeta struct {
 }
 
 var stageInfo = map[Stage]stageMeta{
-	StageCIFailing:         {"CI failing", "fail", groupNeedsYou, 3},
-	StageChangesRequested:  {"Changes requested", "fail", groupNeedsYou, 3},
-	StageReviewRequested:   {"Review requested", "needs", groupNeedsYou, 3},
-	StageReadyToMerge:      {"Ready to merge", "ok", groupNeedsYou, 4},
-	StagePlanning:          {"Plan needs review", "needs", groupNeedsYou, 1},
-	StageMergedJiraPending: {"Merged, update Jira", "needs", groupNeedsYou, 5},
-	StageAwaitingChanges:   {"Changes requested, waiting on author", "active", groupWaiting, 3},
-	StageInReview:          {"In review", "active", groupWaiting, 3},
-	StageCoding:            {"Coding", "active", groupInProgress, 2},
-	StageTicket:            {"Not started", "idle", groupNotStarted, 0},
-	StagePlanBacklog:       {"Plan in backlog", "idle", groupPlans, 1},
-	StageCleanup:           {"Done, clean up", "needs", groupCleanup, 6},
-	StageDone:              {"Done", "ok", groupDone, 6},
+	StageCIFailing:        {"CI failing", "fail", groupNeedsYou, 3},
+	StageChangesRequested: {"Changes requested", "fail", groupNeedsYou, 3},
+	StageReviewRequested:  {"Review requested", "needs", groupNeedsYou, 3},
+	StageReadyToMerge:     {"Ready to merge", "ok", groupNeedsYou, 4},
+	StagePlanning:         {"Plan needs review", "needs", groupNeedsYou, 1},
+	StageMergedTicketOpen: {"Merged, update Jira", "needs", groupNeedsYou, 5},
+	StageAwaitingChanges:  {"Changes requested, waiting on author", "active", groupWaiting, 3},
+	StageInReview:         {"In review", "active", groupWaiting, 3},
+	StageCoding:           {"Coding", "active", groupInProgress, 2},
+	StageTicket:           {"Not started", "idle", groupNotStarted, 0},
+	StagePlanBacklog:      {"Plan in backlog", "idle", groupPlans, 1},
+	StageCleanup:          {"Done, clean up", "needs", groupCleanup, 6},
+	StageDone:             {"Done", "ok", groupDone, 6},
 }
 
 const (
@@ -66,10 +66,11 @@ var stations = []string{"Ticket", "Plan", "Code", "Review", "Ready", "Merged", "
 type Task struct {
 	Key           string
 	Summary       string
-	JiraURL       string
-	JiraStatus    string
-	JiraDone      bool
-	JiraMissing   bool
+	Tracker       string
+	TicketURL     string
+	TicketStatus  string
+	TicketDone    bool
+	TicketMissing bool
 	Priority      string
 	NoTicket      bool
 	Epic          bool
@@ -84,8 +85,13 @@ type Task struct {
 	Worktree      *Worktree
 }
 
-func (t Task) StageLabel() string { return stageInfo[t.Stage].label }
-func (t Task) Tone() string       { return stageInfo[t.Stage].tone }
+func (t Task) StageLabel() string {
+	if t.Stage == StageMergedTicketOpen && t.Tracker == trackerIssue {
+		return "Merged, close issue"
+	}
+	return stageInfo[t.Stage].label
+}
+func (t Task) Tone() string { return stageInfo[t.Stage].tone }
 
 // taskGroup leaves an epic with no work of its own out of the stage sections; it shows only under Epics.
 func taskGroup(t Task) string {
@@ -122,7 +128,7 @@ func (t Task) CanStart() bool {
 		return false
 	}
 	switch t.Stage {
-	case StageMergedJiraPending, StageCleanup, StageDone:
+	case StageMergedTicketOpen, StageCleanup, StageDone:
 		return false
 	}
 	return true
@@ -194,13 +200,13 @@ func progressStage(t *Task) Stage {
 				return StageInReview
 			}
 		case "MERGED":
-			if t.JiraDone || t.JiraMissing || t.NoTicket {
+			if t.TicketDone || t.TicketMissing || t.NoTicket {
 				return StageDone
 			}
-			return StageMergedJiraPending
+			return StageMergedTicketOpen
 		}
 	}
-	if t.JiraDone {
+	if t.TicketDone {
 		return StageDone
 	}
 	if t.Plan != nil && t.Plan.Backlog {
@@ -226,7 +232,7 @@ func preferPR(candidate, current *PR) bool {
 }
 
 type sources struct {
-	issues    map[string]JiraIssue
+	issues    map[string]Ticket
 	resolved  map[string]bool
 	missing   map[string]bool
 	prs       []PR
@@ -241,7 +247,7 @@ func buildTasks(cfg *Config, s sources, now time.Time) []Task {
 	get := func(key string) *Task {
 		t, ok := byKey[key]
 		if !ok {
-			t = &Task{Key: key, JiraURL: cfg.issueURL(key)}
+			t = &Task{Key: key, Tracker: cfg.tracker(key), TicketURL: cfg.issueURL(key)}
 			byKey[key] = t
 		}
 		return t
@@ -250,8 +256,8 @@ func buildTasks(cfg *Config, s sources, now time.Time) []Task {
 	for key, is := range s.issues {
 		t := get(key)
 		t.Summary = is.Summary
-		t.JiraStatus = is.Status
-		t.JiraDone = is.Done
+		t.TicketStatus = is.Status
+		t.TicketDone = is.Done
 		t.Priority = is.Priority
 		t.Updated = is.Updated
 		t.Epic = is.Epic
@@ -302,7 +308,7 @@ func buildTasks(cfg *Config, s sources, now time.Time) []Task {
 		if t.PR != nil && t.PR.UpdatedAt.After(t.Updated) {
 			t.Updated = t.PR.UpdatedAt
 		}
-		t.JiraMissing = s.missing[t.Key]
+		t.TicketMissing = s.missing[t.Key]
 		t.Stage = stageFor(t)
 		if t.Stage == StageDone && !t.doneSince(doneCutoff, s.resolved[t.Key]) {
 			continue
@@ -349,10 +355,10 @@ type EpicChild struct {
 
 // buildEpics expects tasks in board order. Children come from both the tasks' parents and the
 // children search, so either one failing still leaves the other's.
-func buildEpics(cfg *Config, tasks []Task, children map[string][]JiraIssue) []EpicGroup {
+func buildEpics(cfg *Config, tasks []Task, children map[string][]Ticket) []EpicGroup {
 	var groups []EpicGroup
 	for _, epic := range tasks {
-		if !epic.Epic || epic.JiraDone {
+		if !epic.Epic || epic.TicketDone {
 			continue
 		}
 		listed := map[string]bool{}
@@ -367,7 +373,7 @@ func buildEpics(cfg *Config, tasks []Task, children map[string][]JiraIssue) []Ep
 			}
 			seen[t.Key] = true
 			c := EpicChild{Task: t, OnBoard: true}
-			if c.JiraDone {
+			if c.TicketDone {
 				done = append(done, c)
 			} else {
 				onBoard = append(onBoard, c)
@@ -378,11 +384,11 @@ func buildEpics(cfg *Config, tasks []Task, children map[string][]JiraIssue) []Ep
 				continue
 			}
 			seen[is.Key] = true
-			t := Task{Key: is.Key, Summary: is.Summary, JiraURL: cfg.issueURL(is.Key), JiraStatus: is.Status, JiraDone: is.Done,
-				Priority: is.Priority, Parent: epic.Key, ParentSummary: epic.Summary, ParentURL: epic.JiraURL}
+			t := Task{Key: is.Key, Summary: is.Summary, Tracker: cfg.tracker(is.Key), TicketURL: cfg.issueURL(is.Key), TicketStatus: is.Status,
+				TicketDone: is.Done, Priority: is.Priority, Parent: epic.Key, ParentSummary: epic.Summary, ParentURL: epic.TicketURL}
 			t.Stage = stageFor(&t)
 			c := EpicChild{Task: t, Assignee: is.Assignee}
-			if c.JiraDone {
+			if c.TicketDone {
 				done = append(done, c)
 			} else {
 				open = append(open, c)
