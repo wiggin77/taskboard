@@ -70,6 +70,13 @@ func startPlan(cfg *Config, t Task, branches map[string][]string) (StartPlan, er
 		}
 		return StartPlan{Mode: mode, Repo: wt.Repo, Path: wt.Path, Branch: wt.Branch}, nil
 	}
+	if t.NoTicket {
+		r, ok := cfg.repo(t.PR.Repo)
+		if !ok || r.Path == "" || t.PR.State != "OPEN" {
+			return StartPlan{}, fmt.Errorf("%s is not an open PR in a repo with a local checkout", t.DisplayKey())
+		}
+		return StartPlan{Mode: StartPR, Repo: r.Name, Path: worktreePath(cfg, r, "pr"+strconv.Itoa(t.PR.Number)), Branch: t.PR.Branch, PR: t.PR.Number}, nil
+	}
 	repos := localRepos(cfg)
 	if len(repos) == 0 {
 		return StartPlan{}, errors.New("no repo has a local checkout; add one in Settings")
@@ -175,15 +182,26 @@ func listBranches(ctx context.Context, cfg *Config) (map[string][]string, error)
 
 // liveTask replaces a task's session and worktree with what exists now, since the snapshot can be minutes old.
 func liveTask(ctx context.Context, cfg *Config, t Task) (Task, error) {
+	t.Session, t.Worktree = nil, nil
+	if t.NoTicket {
+		r, ok := cfg.repo(t.PR.Repo)
+		if !ok || r.Path == "" {
+			return t, fmt.Errorf("%s has no local checkout", t.PR.Repo)
+		}
+		wts, err := listWorktrees(ctx, cfg, r)
+		if err != nil {
+			return t, fmt.Errorf("%s worktrees: %w", r.Name, err)
+		}
+		t.attachPRSession(wts, listWindows(ctx, cfg))
+		return t, nil
+	}
 	sessions := ticketSessions(listWindows(ctx, cfg))
-	t.Session = nil
 	for i := range sessions {
 		if sessions[i].Key == t.Key {
 			t.Session = &sessions[i]
 			break
 		}
 	}
-	t.Worktree = nil
 	for _, r := range localRepos(cfg) {
 		wts, err := listWorktrees(ctx, cfg, r)
 		if err != nil {
@@ -198,15 +216,17 @@ func liveTask(ctx context.Context, cfg *Config, t Task) (Task, error) {
 	return t, nil
 }
 
-func startSession(ctx context.Context, cfg *Config, key string, p StartPlan) (string, error) {
+func startSession(ctx context.Context, cfg *Config, t Task, p StartPlan) (string, error) {
 	if p.Mode != StartResume {
 		if err := createWorktree(ctx, cfg, p); err != nil {
 			return "", err
 		}
 	}
-	resume := p.Mode == StartResume || p.Mode == StartRestore
-	command := cfg.agent(resume && canResume(cfg, p.Path))
-	return openWindow(ctx, cfg, key, p.Path, strings.ReplaceAll(command, "{key}", key))
+	resume := (p.Mode == StartResume || p.Mode == StartRestore) && canResume(cfg, p.Path)
+	if t.NoTicket {
+		return openWindow(ctx, cfg, t.PRSession, p.Path, keylessCommand(cfg, resume))
+	}
+	return openWindow(ctx, cfg, t.Key, p.Path, strings.ReplaceAll(cfg.agent(resume), "{key}", t.Key))
 }
 
 // canResume reports whether the resume command has something to resume in dir. claude --continue fails
@@ -697,7 +717,7 @@ func startReview(ctx context.Context, cfg *Config, l PRLink) (string, error) {
 	return openWindow(ctx, cfg, name, dir, keylessCommand(cfg, resume && canResume(cfg, dir)))
 }
 
-// Reviews and repo sessions have no ticket, so {key} is dropped; the user types the prompt themselves.
+// Reviews, ticketless PRs and repo sessions have no ticket, so {key} is dropped; the user types the prompt themselves.
 func keylessCommand(cfg *Config, resume bool) string {
 	return strings.ReplaceAll(cfg.agent(resume), "{key}", "")
 }

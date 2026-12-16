@@ -3,8 +3,10 @@ package main
 import (
 	"cmp"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -73,6 +75,8 @@ type Task struct {
 	TicketMissing bool
 	Priority      string
 	NoTicket      bool
+	// PRSession names a ticketless PR's worktree and window; empty when its repo has no local checkout.
+	PRSession     string
 	Epic          bool
 	Parent        string
 	ParentSummary string
@@ -124,7 +128,7 @@ func (t Task) removableWorktree() *Worktree {
 }
 
 func (t Task) CanStart() bool {
-	if t.NoTicket || t.Session != nil {
+	if t.Session != nil || t.NoTicket && (t.PRSession == "" || t.PR.State != "OPEN") {
 		return false
 	}
 	switch t.Stage {
@@ -132,6 +136,33 @@ func (t Task) CanStart() bool {
 		return false
 	}
 	return true
+}
+
+// SessionID names the task in session routes and is its tmux window's name.
+func (t Task) SessionID() string {
+	if t.NoTicket {
+		return t.PRSession
+	}
+	return t.Key
+}
+
+// attachPRSession joins a ticketless PR to the worktree and window named after it, as no ticket key can.
+func (t *Task) attachPRSession(wts []Worktree, windows []Session) {
+	if t.PRSession == "" {
+		return
+	}
+	for i := range wts {
+		if !wts[i].Main && strings.EqualFold(wts[i].Repo, t.PR.Repo) && filepath.Base(wts[i].Path) == t.PRSession {
+			t.Worktree = &wts[i]
+			break
+		}
+	}
+	for i := range windows {
+		if windows[i].Repo == "" && windows[i].Name == t.PRSession {
+			t.Session = &windows[i]
+			break
+		}
+	}
 }
 
 func (t Task) DisplayKey() string {
@@ -269,7 +300,12 @@ func buildTasks(cfg *Config, s sources, now time.Time) []Task {
 		pr := &s.prs[i]
 		if pr.Key == "" {
 			key := pr.Repo + "#" + strconv.Itoa(pr.Number)
-			byKey[key] = &Task{Key: key, NoTicket: true, PR: pr}
+			t := &Task{Key: key, NoTicket: true, PR: pr}
+			if r, ok := cfg.repo(pr.Repo); ok && r.Path != "" {
+				t.PRSession = reviewName(r, pr.Number)
+				t.attachPRSession(s.worktrees, s.sessions)
+			}
+			byKey[key] = t
 			continue
 		}
 		if t := get(pr.Key); preferPR(pr, t.PR) {
@@ -287,6 +323,9 @@ func buildTasks(cfg *Config, s sources, now time.Time) []Task {
 	}
 	for i := range s.sessions {
 		sess := &s.sessions[i]
+		if sess.Key == "" {
+			continue
+		}
 		if t := get(sess.Key); t.Session == nil {
 			t.Session = sess
 		}

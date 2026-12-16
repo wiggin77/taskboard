@@ -669,6 +669,7 @@ func TestReviewRowsForTaskPRs(t *testing.T) {
 		{Repo: "mattermost/mattermost", Number: 15, Role: RoleRequested, Review: &Review{Worktree: &Worktree{}}},
 		{Repo: "mattermost/mattermost", Number: 16, Role: RoleRequested},
 		{Repo: "mattermost/mattermost", Number: 17, Role: RoleRequested},
+		{Repo: "mattermost/mattermost", Number: 18, Role: RoleRequested, Review: &Review{Worktree: &Worktree{}}},
 	}
 	prs := []PR{
 		{Repo: "mattermost/mattermost", Number: 12},
@@ -677,9 +678,10 @@ func TestReviewRowsForTaskPRs(t *testing.T) {
 		{Repo: "mattermost/mattermost", Number: 15},
 		{Repo: "mattermost/mattermost", Number: 16, Draft: true, ReviewRequested: true},
 		{Repo: "mattermost/mattermost", Number: 17, Draft: true},
+		{Repo: "mattermost/mattermost", Number: 18},
 	}
 
-	tasks := []Task{{PR: &prs[0]}, {PR: &prs[2]}, {PR: &prs[3]}, {PR: &prs[4]}, {PR: &prs[5]}}
+	tasks := []Task{{PR: &prs[0]}, {PR: &prs[2]}, {PR: &prs[3]}, {PR: &prs[4]}, {PR: &prs[5]}, {PR: &prs[6], NoTicket: true}}
 	numbers := func(links []PRLink) []int {
 		var got []int
 		for _, l := range links {
@@ -688,7 +690,12 @@ func TestReviewRowsForTaskPRs(t *testing.T) {
 		return got
 	}
 	if got, want := numbers(withoutTaskPRs(slices.Clone(links), tasks, "wiggin77")), []int{13, 12, 15, 16}; !slices.Equal(got, want) {
-		t.Errorf("rows kept %v, want %v: drop rows for PRs a task shows, keep other PRs' rows, rows with a review session and drafts requesting you", got, want)
+		t.Errorf("rows kept %v, want %v: drop rows for PRs a task shows, keep other PRs' rows, rows with a review session (unless the task is ticketless) and drafts requesting you", got, want)
+	}
+	leftovers := []PRLink{{Repo: "Mattermost/Mattermost", Number: 18}, {Repo: "mattermost/mattermost", Number: 19}, {Repo: "mattermost/mattermost", Number: 20}}
+	keyed := []PR{prs[6], {Repo: "mattermost/mattermost", Number: 19, Key: "MM-19"}}
+	if got, want := numbers(withoutPRSessions(leftovers, keyed)), []int{19, 20}; !slices.Equal(got, want) {
+		t.Errorf("leftovers kept %v, want %v: a ticketless PR's task shows its session", got, want)
 	}
 	if got, want := numbers(withoutTaskPRs(slices.Clone(links), tasks, "")), numbers(links); !slices.Equal(got, want) {
 		t.Errorf("rows kept %v, want all %v while the GitHub login is unknown", got, want)
@@ -1792,6 +1799,16 @@ func TestStartPlan(t *testing.T) {
 		}
 	}
 
+	ticketless := Task{Key: "mattermost/mmetl#7", NoTicket: true, PR: openPR}
+	branches := map[string][]string{"mattermost/mmetl": {"fix-import"}}
+	if got, err := startPlan(cfg, ticketless, branches); err != nil || !reflect.DeepEqual(got, StartPlan{Mode: StartPR, Repo: "mattermost/mmetl", Path: "/src/mmetl-pr7", Branch: "fix-import", PR: 7}) {
+		t.Errorf("ticketless PR: %+v, %v; want its PR checked out in a worktree named after it", got, err)
+	}
+	ticketless.PR = &PR{Repo: "mattermost/logr", Number: 3, State: "OPEN"}
+	if _, err := startPlan(cfg, ticketless, nil); err == nil {
+		t.Error("a ticketless PR in a repo without a checkout should be an error")
+	}
+
 	cfg.WorktreeDir = "/wt"
 	if got, _ := startPlan(cfg, Task{Key: "MM-2"}, nil); got.Path != "/wt/mattermost-MM-2" {
 		t.Errorf("with worktree_dir: path = %s", got.Path)
@@ -1799,6 +1816,48 @@ func TestStartPlan(t *testing.T) {
 	cfg.Repos = []RepoConfig{{Name: "mattermost/logr"}}
 	if _, err := startPlan(cfg, Task{Key: "MM-2"}, nil); err == nil {
 		t.Error("no local checkout should be an error")
+	}
+}
+
+func TestTicketlessPRSessions(t *testing.T) {
+	cfg := sessionConfig(t)
+	s := sources{
+		prs: []PR{
+			{Repo: "mattermost/mmetl", Number: 7, State: "OPEN", Branch: "fix-import"},
+			{Repo: "mattermost/mmetl", Number: 8, State: "OPEN"},
+			{Repo: "mattermost/logr", Number: 3, State: "OPEN"},
+		},
+		worktrees: []Worktree{
+			{Repo: "mattermost/mmetl", Path: "/src/mmetl", Branch: "master", Main: true},
+			{Repo: "mattermost/mmetl", Path: "/src/mmetl-pr7", Branch: "fix-import"},
+			{Repo: "mattermost/mattermost", Path: "/src/mattermost-pr8"},
+		},
+		sessions: []Session{
+			{Name: "mmetl-pr7", Target: "w:1"},
+			{Name: "mmetl-pr8", Repo: "mattermost/mmetl", Target: "w:2"},
+			{Name: "notes", Target: "w:3"},
+		},
+	}
+	tasks := buildTasks(cfg, s, time.Now())
+	byKey := map[string]Task{}
+	for _, task := range tasks {
+		byKey[task.Key] = task
+	}
+	if len(tasks) != 3 {
+		t.Fatalf("tasks = %+v, want one per PR and none for keyless windows", tasks)
+	}
+	if got := byKey["mattermost/mmetl#7"]; got.SessionID() != "mmetl-pr7" || got.Worktree == nil || got.Worktree.Path != "/src/mmetl-pr7" || got.Session == nil || got.Session.Target != "w:1" || got.CanStart() {
+		t.Errorf("PR 7 should have its worktree and window: %+v", got)
+	}
+	if got := byKey["mattermost/mmetl#8"]; got.SessionID() != "mmetl-pr8" || got.Worktree != nil || got.Session != nil || !got.CanStart() {
+		t.Errorf("PR 8 should be startable, with no other repo's worktree or repo session joined: %+v", got)
+	}
+	if got := byKey["mattermost/logr#3"]; got.SessionID() != "" || got.CanStart() {
+		t.Errorf("a PR in a repo without a checkout cannot start a session: %+v", got)
+	}
+	merged := Task{NoTicket: true, PRSession: "mmetl-pr9", PR: &PR{State: "MERGED"}, Stage: StageInReview}
+	if merged.CanStart() {
+		t.Error("a merged ticketless PR should not start a session")
 	}
 }
 
@@ -2107,6 +2166,13 @@ func TestControls(t *testing.T) {
 	}
 	if c := prControls(PRLink{ReviewName: "mm-pr1", Role: RoleLeftover, Review: &Review{Worktree: &Worktree{}}}, local); c.Start != "" || c.Clean == "" {
 		t.Errorf("leftover review: %+v", c)
+	}
+	pr := &PR{Repo: "mattermost/mmetl", Number: 7, State: "OPEN"}
+	if c := taskControls(Task{Key: "mattermost/mmetl#7", NoTicket: true, PRSession: "mmetl-pr7", PR: pr, Stage: StageInReview}, local); c.ID != "mmetl-pr7" || c.Start != "Start session" || c.WebStart != "/term/mmetl-pr7?start=1" || c.Group != "mattermost/mmetl#7" {
+		t.Errorf("ticketless PR: %+v", c)
+	}
+	if c := taskControls(Task{Key: "mattermost/logr#3", NoTicket: true, PR: pr, Stage: StageInReview}, local); c.ID != "" {
+		t.Errorf("ticketless PR without a local checkout: %+v", c)
 	}
 	if c := taskControls(Task{Key: "MM-1", Stage: StageTicket}, indexData{}); c.Group != "MM-1" {
 		t.Errorf("task tab group: %+v", c)
@@ -4319,6 +4385,7 @@ func TestStartSessionCommands(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name    string
+		task    Task
 		plan    StartPlan
 		setup   func(*Config, *fakeLocal, string)
 		want    []string
@@ -4345,6 +4412,8 @@ func TestStartSessionCommands(t *testing.T) {
 			want: append([]string{"git worktree add {path} MM-1-old"}, window("MM-1", "agent MM-1")...)},
 		{name: "open PR", plan: StartPlan{Mode: StartPR, PR: 5},
 			want: append([]string{"git worktree add --detach {path}", "gh pr checkout 5 --repo mattermost/mattermost"}, window("MM-1", "agent MM-1")...)},
+		{name: "ticketless PR", task: Task{Key: "mattermost/mattermost#5", NoTicket: true, PRSession: "mattermost-pr5"}, plan: StartPlan{Mode: StartPR, PR: 5},
+			want: append([]string{"git worktree add --detach {path}", "gh pr checkout 5 --repo mattermost/mattermost"}, window("mattermost-pr5", "agent ")...)},
 		{name: "PR checkout fails", plan: StartPlan{Mode: StartPR, PR: 5},
 			setup:   func(_ *Config, l *fakeLocal, _ string) { l.fail = []string{"gh pr checkout"} },
 			want:    []string{"git worktree add --detach {path}", "gh pr checkout 5 --repo mattermost/mattermost", "git worktree remove --force {path}"},
@@ -4374,7 +4443,11 @@ func TestStartSessionCommands(t *testing.T) {
 				c.setup(cfg, l, p.Path)
 			}
 			f := fakeCommands(t, l.handle)
-			target, err := startSession(t.Context(), cfg, "MM-1", p)
+			task := c.task
+			if task.Key == "" {
+				task.Key = "MM-1"
+			}
+			target, err := startSession(t.Context(), cfg, task, p)
 			if c.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
 					t.Errorf("err = %v, want one mentioning %q", err, c.wantErr)
@@ -4553,6 +4626,8 @@ func TestSessionEndpoints(t *testing.T) {
 		Tasks: []Task{
 			{Key: "MM-1", Summary: "Fix it", Stage: StageTicket},
 			{Key: "MM-2", Summary: "Done", Stage: StageCleanup, Session: &Session{Key: "MM-2", Target: "taskboard:2"}},
+			{Key: r.Name + "#8", NoTicket: true, PRSession: "mattermost-pr8", Summary: "docs", Stage: StageInReview,
+				PR: &PR{Repo: r.Name, Number: 8, State: "OPEN", Branch: "docs"}},
 		},
 		Reviews: []PRLink{{Repo: r.Name, Number: 7, ReviewName: "mattermost-pr7", Role: RoleRequested}},
 		Repos:   []RepoRow{{Name: r.Name, Checkout: "mattermost", Windows: []Session{{Name: "mattermost-spike", Repo: r.Name, Target: "taskboard:5"}}}},
@@ -4606,6 +4681,21 @@ func TestSessionEndpoints(t *testing.T) {
 	if code, _ := post("/cleanup/MM-2", "force=1"); code != http.StatusOK || len(f.ranMatching("git worktree remove --force "+wtPath)) != 1 {
 		t.Errorf("forced clean-up: %d, ran %q", code, f.ran())
 	}
+
+	pr8 := worktreePath(cfg, r, "pr8")
+	if code, body := post("/start/mattermost-pr8", ""); code != http.StatusOK || body["target"] != "taskboard:4" ||
+		len(f.ranMatching("git worktree add --detach "+pr8)) != 1 || len(f.ranMatching("tmux new-window -d -t =taskboard: -n mattermost-pr8 -c "+pr8)) != 1 {
+		t.Errorf("ticketless PR start: %d %v, ran %q", code, body, f.ran())
+	}
+	if code, _ := post("/start/"+url.PathEscape(r.Name+"#8"), ""); code != http.StatusNotFound {
+		t.Errorf("ticketless PR start by key: %d, want 404 since its routes use the session name", code)
+	}
+	board.snap.Tasks[2].Session = &Session{Name: "mattermost-pr8", Target: "taskboard:3"}
+	l.windows = []string{"mattermost-pr8"}
+	if code, _ := post("/stop/mattermost-pr8", ""); code != http.StatusNoContent || len(f.ranMatching("tmux kill-window -t taskboard:1")) != 1 {
+		t.Errorf("ticketless PR stop: %d, ran %q", code, f.ran())
+	}
+	l.windows = nil
 
 	if code, body := post("/review/start/mattermost-pr7", ""); code != http.StatusOK || body["target"] != "taskboard:4" {
 		t.Errorf("review start: %d %v, ran %q", code, body, f.ran())

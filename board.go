@@ -178,6 +178,21 @@ func (b *Board) Task(key string) (Task, bool) {
 	return Task{}, false
 }
 
+// SessionTask finds a task by the id its session routes use, which is its key unless it is a ticketless PR.
+func (b *Board) SessionTask(id string) (Task, bool) {
+	if id == "" {
+		return Task{}, false
+	}
+	snap := b.Snapshot()
+	if i := slices.IndexFunc(snap.Tasks, func(t Task) bool { return t.NoTicket && t.PRSession == id }); i >= 0 {
+		return snap.Tasks[i], true
+	}
+	if t, ok := b.Task(id); ok && !t.NoTicket {
+		return t, true
+	}
+	return Task{}, false
+}
+
 func (b *Board) Review(name string) (PRLink, bool) {
 	reviews := b.Snapshot().Reviews
 	if i := slices.IndexFunc(reviews, func(l PRLink) bool { return l.ReviewName != "" && l.ReviewName == name }); i >= 0 {
@@ -404,6 +419,7 @@ func (b *Board) refresh(ctx context.Context) {
 	}()
 
 	_, leftovers := attachReviews(cfg, reviews, loc.worktrees, loc.windows)
+	leftovers = withoutPRSessions(leftovers, r.prs)
 	if len(leftovers) > 0 || len(ghKeys) > 0 {
 		var v ghViews
 		if !time.Now().Before(b.ghPause.until) {
@@ -487,10 +503,11 @@ func (b *Board) compose(ctx context.Context, r *fetched, loc *localState, gen ui
 	}
 
 	s := sources{issues: union(r.issues, r.ghViews, r.ghTickets), resolved: union(r.resolved, r.ghResolved), missing: union(r.missing, r.ghMissing),
-		prs: r.prs, worktrees: loc.worktrees, plans: loc.plans, sessions: ticketSessions(loc.windows)}
+		prs: r.prs, worktrees: loc.worktrees, plans: loc.plans, sessions: loc.windows}
 	tasks := buildTasks(r.cfg, s, time.Now())
 	reviews, leftovers := attachReviews(r.cfg, r.reviews, loc.worktrees, loc.windows)
 	reviews = withoutTaskPRs(reviews, tasks, r.github.login)
+	leftovers = withoutPRSessions(leftovers, r.prs)
 	for i, l := range leftovers {
 		if v, ok := r.views[l.URL]; ok {
 			v.Role, v.ReviewName, v.Review = l.Role, l.ReviewName, l.Review

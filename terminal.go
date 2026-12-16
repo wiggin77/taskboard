@@ -29,7 +29,7 @@ type termData struct {
 }
 
 func (s *server) termTarget(id string) (termData, bool) {
-	if t, ok := s.board.Task(id); ok && !t.NoTicket {
+	if t, ok := s.board.SessionTask(id); ok {
 		return termData{ID: id, Title: t.Summary, StartURL: "/start/" + id}, true
 	}
 	if l, ok := s.board.Review(id); ok {
@@ -213,8 +213,8 @@ func (s *server) attachEnded(cfg *Config, id string) string {
 
 // restartKind says whether starting again would resume an existing worktree or create one.
 func (s *server) restartKind(ctx context.Context, cfg *Config, id string) string {
-	if cfg.findKey(id) == id {
-		if t, err := liveTask(ctx, cfg, Task{Key: id}); err == nil && t.Worktree != nil {
+	if t, ok := s.board.SessionTask(id); ok {
+		if t, err := liveTask(ctx, cfg, t); err == nil && t.Worktree != nil {
 			return "resume"
 		}
 		return "start"
