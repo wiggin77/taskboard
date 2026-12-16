@@ -311,7 +311,7 @@ func TestGitHubResult(t *testing.T) {
 		"s1": {"nodes": [
 			{"number": 3, "state": "OPEN", "headRefName": "MM-3-x", "repository": {"nameWithOwner": "mattermost/mattermost"},
 			 "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "User", "login": "Wiggin77"}}]}},
-			{"number": 4, "state": "OPEN", "headRefName": "MM-4-x", "repository": {"nameWithOwner": "mattermost/mattermost"},
+			{"number": 4, "state": "OPEN", "headRefName": "MM-4-x", "isCrossRepository": true, "repository": {"nameWithOwner": "mattermost/mattermost"},
 			 "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "Team"}}, {"requestedReviewer": {"__typename": "User", "login": "someone"}}]}}
 		]},
 		"s2": {"nodes": [
@@ -340,6 +340,9 @@ func TestGitHubResult(t *testing.T) {
 	for _, pr := range res.prs {
 		if pr.Repo != "mattermost/mattermost" {
 			t.Errorf("PR %d repo %q, want the configured name", pr.Number, pr.Repo)
+		}
+		if pr.Fork != (pr.Number == 4) {
+			t.Errorf("PR %d Fork = %v", pr.Number, pr.Fork)
 		}
 		got = append(got, want{pr.Number, pr.Assigned, pr.ReviewRequested})
 	}
@@ -1855,6 +1858,33 @@ func TestTicketlessPRSessions(t *testing.T) {
 	if got := byKey["mattermost/logr#3"]; got.SessionID() != "" || got.CanStart() {
 		t.Errorf("a PR in a repo without a checkout cannot start a session: %+v", got)
 	}
+	onBranch := func(pr PR, wts []Worktree, windows []Session) Task {
+		task := Task{NoTicket: true, PRSession: "mmetl-pr9", PR: &pr}
+		task.attachPRSession(wts, windows)
+		return task
+	}
+	pr9 := PR{Repo: "mattermost/mmetl", Number: 9, State: "OPEN", Branch: "chore/template"}
+	wts := []Worktree{
+		{Repo: "mattermost/mattermost", Path: "/src/mattermost-x", Branch: "chore/template"},
+		{Repo: "mattermost/mmetl", Path: "/src/mmetl-template", Branch: "chore/template"},
+	}
+	windows := []Session{
+		{Name: "mmetl-template", Repo: "mattermost/mattermost", Target: "w:1"},
+		{Name: "mmetl-template", Repo: "mattermost/mmetl", Target: "w:2"},
+	}
+	if got := onBranch(pr9, wts, windows); got.Worktree == nil || got.Worktree.Path != "/src/mmetl-template" || got.Session == nil || got.Session.Target != "w:2" || got.CanStart() {
+		t.Errorf("a worktree already on the PR's branch, and its repo session, should be joined: %+v", got)
+	}
+	named := append(slices.Clone(wts), Worktree{Repo: "mattermost/mmetl", Path: "/src/mmetl-pr9", Branch: "chore/template"})
+	if got := onBranch(pr9, named, append(slices.Clone(windows), Session{Name: "mmetl-pr9", Target: "w:3"})); got.Worktree.Path != "/src/mmetl-pr9" || got.Session.Target != "w:3" {
+		t.Errorf("the worktree and window named after the PR come first: %+v", got)
+	}
+	fork := pr9
+	fork.Fork = true
+	if got := onBranch(fork, wts, windows); got.Worktree != nil || got.Session != nil {
+		t.Errorf("a fork's branch name says nothing about local branches: %+v", got)
+	}
+
 	merged := Task{NoTicket: true, PRSession: "mmetl-pr9", PR: &PR{State: "MERGED"}, Stage: StageInReview}
 	if merged.CanStart() {
 		t.Error("a merged ticketless PR should not start a session")
@@ -4717,6 +4747,23 @@ func TestSessionEndpoints(t *testing.T) {
 	l.windows = []string{"mattermost-spike/mattermost/mattermost"}
 	if code, _ := post("/repo/stop/mattermost-spike", ""); code != http.StatusNoContent || len(f.ranMatching("tmux kill-window -t taskboard:1")) != 1 {
 		t.Errorf("repo stop: %d, ran %q", code, f.ran())
+	}
+}
+
+func TestTicketlessPRWindow(t *testing.T) {
+	cfg, r := localConfig(t)
+	fakeCommands(t, (&fakeLocal{
+		worktrees: []fakeWorktree{{path: r.Dir(), branch: "master"}, {path: worktreePath(cfg, r, "template"), branch: "chore/template"}},
+		windows:   []string{"MM-1", "mattermost-template/" + r.Name},
+	}).handle)
+	board := NewBoard(cfg)
+	board.snap.Tasks = []Task{{Key: r.Name + "#8", NoTicket: true, PRSession: "mattermost-pr8", PR: &PR{Repo: r.Name, Number: 8, State: "OPEN", Branch: "chore/template"}}}
+	s := &server{board: board}
+	if got, ok := s.window(t.Context(), cfg, "mattermost-pr8"); got != "taskboard:2" || !ok {
+		t.Errorf("ticketless PR window = %q, %v; want the repo session in the worktree on its branch", got, ok)
+	}
+	if got, ok := s.window(t.Context(), cfg, "MM-1"); got != "taskboard:1" || !ok {
+		t.Errorf("ticket window = %q, %v", got, ok)
 	}
 }
 

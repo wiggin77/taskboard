@@ -35,12 +35,14 @@ func (s CIState) String() string {
 }
 
 type PR struct {
-	Repo            string
-	Key             string
-	Number          int
-	Title           string
-	URL             string
-	Branch          string
+	Repo   string
+	Key    string
+	Number int
+	Title  string
+	URL    string
+	Branch string
+	// Fork is set for a PR from another repo, whose branch name says nothing about local branches.
+	Fork            bool
 	HeadSHA         string
 	State           string
 	Draft           bool
@@ -67,6 +69,7 @@ type ghPRNode struct {
 	URL            string    `json:"url"`
 	Body           string    `json:"body"`
 	HeadRefName    string    `json:"headRefName"`
+	IsCrossRepo    bool      `json:"isCrossRepository"`
 	HeadRefOid     string    `json:"headRefOid"`
 	State          string    `json:"state"`
 	IsDraft        bool      `json:"isDraft"`
@@ -163,6 +166,7 @@ func (n ghPRNode) pr(cfg *Config, repo string) PR {
 		Title:     n.Title,
 		URL:       n.URL,
 		Branch:    n.HeadRefName,
+		Fork:      n.IsCrossRepo,
 		HeadSHA:   n.HeadRefOid,
 		State:     n.State,
 		Draft:     n.IsDraft,
@@ -405,12 +409,12 @@ func (f prFragment) text() string {
 const closingRefs = `closingIssuesReferences(first: 5) { nodes { number repository { nameWithOwner } } }`
 
 var prFragments = [...]prFragment{
-	prOpen: {"openPR", "PullRequest", `number title url body headRefName headRefOid state isDraft reviewDecision updatedAt mergedAt
+	prOpen: {"openPR", "PullRequest", `number title url body headRefName isCrossRepository headRefOid state isDraft reviewDecision updatedAt mergedAt
   repository { nameWithOwner } author { login } ` + closingRefs + `
   reviewRequests(first: 50) { nodes { requestedReviewer { __typename ... on User { login } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { pageInfo { hasNextPage } nodes {
     __typename ... on CheckRun { status conclusion } ... on StatusContext { state } } } } } } }`},
-	prMerged:  {"mergedPR", "PullRequest", `number title url headRefName headRefOid state isDraft reviewDecision updatedAt mergedAt repository { nameWithOwner } ` + closingRefs},
+	prMerged:  {"mergedPR", "PullRequest", `number title url headRefName isCrossRepository headRefOid state isDraft reviewDecision updatedAt mergedAt repository { nameWithOwner } ` + closingRefs},
 	prLink:    {"linkPR", "PullRequest", `number title url body headRefName isDraft updatedAt state repository { nameWithOwner } author { login } ` + closingRefs},
 	issueKind: {"issue", "Issue", `number title url state stateReason updatedAt repository { nameWithOwner }`},
 }
