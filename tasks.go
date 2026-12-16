@@ -146,23 +146,41 @@ func (t Task) SessionID() string {
 	return t.Key
 }
 
-// attachPRSession joins a ticketless PR to the worktree and window named after it, as no ticket key can.
+// attachPRSession joins a ticketless PR to the worktree and window named after it, as no ticket key can, or else
+// to a worktree already on the PR's branch, which git would not check out a second time, and a repo session there.
 func (t *Task) attachPRSession(wts []Worktree, windows []Session) {
 	if t.PRSession == "" {
 		return
 	}
+	var onBranch *Worktree
 	for i := range wts {
-		if !wts[i].Main && strings.EqualFold(wts[i].Repo, t.PR.Repo) && filepath.Base(wts[i].Path) == t.PRSession {
-			t.Worktree = &wts[i]
+		wt := &wts[i]
+		if !strings.EqualFold(wt.Repo, t.PR.Repo) {
+			continue
+		}
+		if !wt.Main && filepath.Base(wt.Path) == t.PRSession {
+			t.Worktree = wt
 			break
 		}
+		if onBranch == nil && !t.PR.Fork && wt.Branch != "" && wt.Branch == t.PR.Branch {
+			onBranch = wt
+		}
 	}
+	if t.Worktree == nil {
+		t.Worktree = onBranch
+	}
+	var repoWindow *Session
 	for i := range windows {
-		if windows[i].Repo == "" && windows[i].Name == t.PRSession {
-			t.Session = &windows[i]
-			break
+		w := &windows[i]
+		if w.Repo == "" && w.Name == t.PRSession {
+			t.Session = w
+			return
+		}
+		if repoWindow == nil && t.Worktree != nil && strings.EqualFold(w.Repo, t.PR.Repo) && w.Name == filepath.Base(t.Worktree.Path) {
+			repoWindow = w
 		}
 	}
+	t.Session = repoWindow
 }
 
 func (t Task) DisplayKey() string {

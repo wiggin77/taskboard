@@ -118,7 +118,7 @@ On a phone, the board uses larger buttons. On a phone or tablet, while the on-sc
 
 **Clean up** (trash icon, on Needs clean-up rows) closes the session, removes the worktree and deletes its branch. If there are uncommitted changes or unpushed commits it lists them and asks first, and it always keeps a branch with unpushed commits. A repo's main checkout is never removed or switched to another branch; clean-up only closes its session.
 
-An open PR without a ticket (a `repo#number` row) gets **Start session** too when its repo has a local checkout. It checks out the PR's branch in a worktree named `<folder>-pr<N>`, opens a window with the same name, and starts `agent_command` there without a prompt, since there is no ticket key for `{key}`. Once the PR merges, the row moves to Needs clean-up like any other task. If the PR closes without merging, or drops off the board, its worktree shows up in the Reviews section for clean-up, which keeps the PR's branch.
+An open PR without a ticket (a `repo#number` row) gets **Start session** too when its repo has a local checkout. It checks out the PR's branch in a worktree named `<folder>-pr<N>`, opens a window with the same name, and starts `agent_command` there without a prompt, since there is no ticket key for `{key}`. If a worktree already has the PR's branch checked out (git allows only one), the row uses that worktree instead, along with a repo session running there; this doesn't apply to PRs from forks, whose branch names can match unrelated local branches. Once the PR merges, the row moves to Needs clean-up like any other task. If the PR closes without merging, or drops off the board, its worktree shows up in the Reviews section for clean-up, which keeps the PR's branch.
 
 ### Reviews
 
