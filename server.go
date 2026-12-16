@@ -175,7 +175,8 @@ type controls struct {
 }
 
 func taskControls(t Task, d indexData) controls {
-	c := controls{ID: t.Key, Group: t.Key, Session: t.Session != nil, WebStart: "/term/" + t.Key + "?start=1"}
+	id := t.SessionID()
+	c := controls{ID: id, Group: t.Key, Session: t.Session != nil, WebStart: "/term/" + id + "?start=1"}
 	if c.Session {
 		c.Native, c.Web, c.Stop = d.Native, d.CanAct, d.CanAct
 	} else if d.CanAct && t.CanStart() {
@@ -540,7 +541,7 @@ func (s *server) attach(w http.ResponseWriter, r *http.Request) {
 	if !s.allowNative(w, r) {
 		return
 	}
-	t, ok := s.board.Task(r.PathValue("key"))
+	t, ok := s.board.SessionTask(r.PathValue("key"))
 	if !ok || t.Session == nil {
 		http.NotFound(w, r)
 		return
@@ -646,8 +647,8 @@ func (s *server) action(w http.ResponseWriter, r *http.Request) (*Config, Task, 
 	if !s.allowAction(w, r) {
 		return nil, Task{}, nil, false
 	}
-	t, ok := s.board.Task(r.PathValue("key"))
-	if !ok || t.NoTicket {
+	t, ok := s.board.SessionTask(r.PathValue("key"))
+	if !ok {
 		http.NotFound(w, r)
 		return nil, Task{}, nil, false
 	}
@@ -715,7 +716,7 @@ func (s *server) start(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		target, err = startSession(ctx, cfg, t.Key, plan)
+		target, err = startSession(ctx, cfg, t, plan)
 		s.board.LocalChanged(ctx)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

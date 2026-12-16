@@ -191,7 +191,8 @@ type prRef struct {
 func refOf(repo string, number int) prRef { return prRef{strings.ToLower(repo), number} }
 
 // withoutTaskPRs keeps every row while login is unknown, since ReviewRequested can't be trusted then, and keeps
-// the row for a draft that requests you by name, since a draft's stage never shows the request.
+// the row for a draft that requests you by name, since a draft's stage never shows the request. A review session
+// keeps its row unless the task is a ticketless PR's, whose row shows that session.
 func withoutTaskPRs(links []PRLink, tasks []Task, login string) []PRLink {
 	if login == "" {
 		return links
@@ -199,10 +200,24 @@ func withoutTaskPRs(links []PRLink, tasks []Task, login string) []PRLink {
 	shown := map[prRef]bool{}
 	for _, t := range tasks {
 		if t.PR != nil && !(t.PR.Draft && t.PR.ReviewRequested) {
-			shown[refOf(t.PR.Repo, t.PR.Number)] = true
+			shown[refOf(t.PR.Repo, t.PR.Number)] = t.NoTicket
 		}
 	}
-	return slices.DeleteFunc(links, func(l PRLink) bool { return l.Review == nil && shown[refOf(l.Repo, l.Number)] })
+	return slices.DeleteFunc(links, func(l PRLink) bool {
+		noTicket, ok := shown[refOf(l.Repo, l.Number)]
+		return ok && (l.Review == nil || noTicket)
+	})
+}
+
+// withoutPRSessions drops leftovers that belong to a ticketless PR's task, which shows them instead.
+func withoutPRSessions(leftovers []PRLink, prs []PR) []PRLink {
+	ticketless := map[prRef]bool{}
+	for _, pr := range prs {
+		if pr.Key == "" {
+			ticketless[refOf(pr.Repo, pr.Number)] = true
+		}
+	}
+	return slices.DeleteFunc(leftovers, func(l PRLink) bool { return ticketless[refOf(l.Repo, l.Number)] })
 }
 
 func rollupCI(checks []ghCheck) CIState {
