@@ -195,7 +195,10 @@ func (b *Board) SessionTask(id string) (Task, bool) {
 
 func (b *Board) Review(name string) (PRLink, bool) {
 	reviews := b.Snapshot().Reviews
-	if i := slices.IndexFunc(reviews, func(l PRLink) bool { return l.ReviewName != "" && l.ReviewName == name }); i >= 0 {
+	if name == "" {
+		return PRLink{}, false
+	}
+	if i := slices.IndexFunc(reviews, func(l PRLink) bool { return l.ReviewName == name }); i >= 0 {
 		return reviews[i], true
 	}
 	return PRLink{}, false
@@ -505,6 +508,13 @@ func (b *Board) compose(ctx context.Context, r *fetched, loc *localState, gen ui
 	s := sources{issues: union(r.issues, r.ghViews, r.ghTickets), resolved: union(r.resolved, r.ghResolved), missing: union(r.missing, r.ghMissing),
 		prs: r.prs, worktrees: loc.worktrees, plans: loc.plans, sessions: loc.windows}
 	tasks := buildTasks(r.cfg, s, time.Now())
+	for i := range tasks {
+		if pr := tasks[i].PR; pr != nil {
+			if rc, ok := r.cfg.repo(pr.Repo); ok {
+				tasks[i].NoCheckout = missingCheckout(rc)
+			}
+		}
+	}
 	reviews, leftovers := attachReviews(r.cfg, r.reviews, loc.worktrees, loc.windows)
 	reviews = withoutTaskPRs(reviews, tasks, r.github.login)
 	leftovers = withoutPRSessions(leftovers, r.prs)
@@ -566,7 +576,7 @@ func (b *Board) keepUnlisted(issues map[string]Ticket, key string, is Ticket) {
 func scanLocal(ctx context.Context, cfg *Config) localState {
 	l := localState{windows: listWindows(ctx, cfg)}
 	for _, repo := range cfg.Repos {
-		if repo.Path == "" {
+		if repo.Path == "" || missingCheckout(repo) {
 			continue
 		}
 		wts, err := listWorktrees(ctx, cfg, repo)
