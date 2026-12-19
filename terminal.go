@@ -79,6 +79,17 @@ func findWindow(ctx context.Context, cfg *Config, id string) (string, bool) {
 	return "", false
 }
 
+// window finds id's window now. A ticketless PR's can be a repo session named after its worktree instead.
+func (s *server) window(ctx context.Context, cfg *Config, id string) (string, bool) {
+	if t, ok := s.board.SessionTask(id); ok && t.NoTicket {
+		if t, err := liveTask(ctx, cfg, t); err == nil && t.Session != nil {
+			return t.Session.Target, true
+		}
+		return "", false
+	}
+	return findWindow(ctx, cfg, id)
+}
+
 type resize struct {
 	Cols uint16 `json:"cols"`
 	Rows uint16 `json:"rows"`
@@ -106,7 +117,7 @@ func (s *server) termSocket(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	cfg := s.board.Config()
-	target, ok := findWindow(ctx, cfg, id)
+	target, ok := s.window(ctx, cfg, id)
 	if !ok {
 		// The board offered Open because its snapshot still showed a session, so it is stale too.
 		s.board.LocalChanged(ctx)
@@ -204,7 +215,7 @@ var attachPTY = func(linked string) (*os.File, func(), error) {
 func (s *server) attachEnded(cfg *Config, id string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, ok := findWindow(ctx, cfg, id); ok {
+	if _, ok := s.window(ctx, cfg, id); ok {
 		return "detached"
 	}
 	s.board.LocalChanged(ctx)
