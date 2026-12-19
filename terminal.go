@@ -29,13 +29,30 @@ type termData struct {
 }
 
 func (s *server) termTarget(id string) (termData, bool) {
-	if t, ok := s.board.Task(id); ok && !t.NoTicket {
+	if t, ok := s.board.SessionTask(id); ok {
 		return termData{ID: id, Title: t.Summary, StartURL: "/start/" + id}, true
 	}
 	if l, ok := s.board.Review(id); ok {
 		return termData{ID: id, Title: l.Title, StartURL: "/review/start/" + id}, true
 	}
+	if w, ok := s.board.RepoWindow(id); ok {
+		return termData{ID: id, Title: w.Repo}, true
+	}
 	return termData{}, false
+}
+
+// repoTermPage starts a new repo session from the browser terminal, which asks for its name.
+func (s *server) repoTermPage(w http.ResponseWriter, r *http.Request) {
+	if s.accessOf(r) < remote {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	repo, ok := s.board.Config().repo(r.PathValue("repo"))
+	if !ok || repo.Path == "" {
+		http.NotFound(w, r)
+		return
+	}
+	render(w, r, "term.html", termData{Title: repo.Name, StartURL: "/repo/start/" + repo.Name, Start: true})
 }
 
 func (s *server) termPage(w http.ResponseWriter, r *http.Request) {
@@ -103,17 +120,14 @@ func (s *server) termSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer closeLinked(linked)
 
-	cmd := exec.Command("tmux", "attach-session", "-t", "="+linked)
-	cmd.Env = append(withoutEnv(os.Environ(), "TMUX"), "TERM=xterm-256color")
-	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
+	f, stop, err := attachPTY(linked)
 	if err != nil {
 		conn.Close(websocket.StatusInternalError, truncate(err.Error(), 120))
 		return
 	}
 	defer func() {
 		f.Close()
-		cmd.Process.Kill()
-		cmd.Wait()
+		stop()
 	}()
 
 	// Hidden tabs run xterm.js's parser about once a minute, so output piles up for minutes of catch-up.
@@ -171,6 +185,20 @@ func (s *server) termSocket(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// attachPTY is replaced in tests, which never run real commands.
+var attachPTY = func(linked string) (*os.File, func(), error) {
+	cmd := exec.Command("tmux", "attach-session", "-t", "="+linked)
+	cmd.Env = append(withoutEnv(os.Environ(), "TMUX"), "TERM=xterm-256color")
+	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
+	if err != nil {
+		return nil, nil, err
+	}
+	return f, func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}, nil
+}
+
 // attachEnded tells a detach, where the window keeps running, from the window itself closing, which the
 // board should show at once rather than at its next poll.
 func (s *server) attachEnded(cfg *Config, id string) string {
@@ -185,8 +213,8 @@ func (s *server) attachEnded(cfg *Config, id string) string {
 
 // restartKind says whether starting again would resume an existing worktree or create one.
 func (s *server) restartKind(ctx context.Context, cfg *Config, id string) string {
-	if cfg.findKey(id) == id {
-		if t, err := liveTask(ctx, cfg, Task{Key: id}); err == nil && t.Worktree != nil {
+	if t, ok := s.board.SessionTask(id); ok {
+		if t, err := liveTask(ctx, cfg, t); err == nil && t.Worktree != nil {
 			return "resume"
 		}
 		return "start"

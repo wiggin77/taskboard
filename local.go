@@ -21,6 +21,8 @@ type Worktree struct {
 	Branch string
 	Key    string
 	Main   bool
+	// Missing is a worktree git still lists whose folder was deleted.
+	Missing bool
 }
 
 type Plan struct {
@@ -30,6 +32,7 @@ type Plan struct {
 	RelPath  string
 	Branch   string
 	Approved bool
+	Backlog  bool
 	ModTime  time.Time
 }
 
@@ -46,6 +49,8 @@ type Session struct {
 	Key    string
 	Target string
 	Name   string
+	// Repo is set on windows taskboard opened as repo sessions.
+	Repo string
 }
 
 // commandWaitDelay bounds how long Output waits for a command's pipes once it exits or its context ends, so a child that
@@ -63,6 +68,13 @@ func runCmd(ctx context.Context, dir, name string, args ...string) ([]byte, erro
 // runCmdOutput also returns what a failing command printed, for commands such as gh api graphql that
 // print partial results and still exit non-zero.
 func runCmdOutput(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+	return runCommand(ctx, dir, name, args...)
+}
+
+// runCommand is replaced in tests, which never run real commands.
+var runCommand = execCommand
+
+func execCommand(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = commandWaitDelay
@@ -105,6 +117,8 @@ func parseWorktrees(out []byte) []Worktree {
 			wts = append(wts, Worktree{Path: dir, Main: len(wts) == 0})
 		} else if ref, ok := strings.CutPrefix(line, "branch "); ok && len(wts) > 0 {
 			wts[len(wts)-1].Branch = strings.TrimPrefix(ref, "refs/heads/")
+		} else if strings.HasPrefix(line, "prunable") && len(wts) > 0 {
+			wts[len(wts)-1].Missing = true
 		}
 	}
 	return wts
@@ -138,13 +152,15 @@ func findPlans(cfg *Config, repo RepoConfig, wts []Worktree) ([]Plan, error) {
 			if err != nil {
 				return nil, err
 			}
+			status := planStatus(content)
 			plans = append(plans, Plan{
 				Key:      key,
 				Repo:     repo.Name,
 				Path:     p,
 				RelPath:  path.Join(filepath.ToSlash(repo.plansDir()), e.Name()),
 				Branch:   wt.Branch,
-				Approved: planApproved(content),
+				Approved: status == planApproved,
+				Backlog:  status == planBacklog,
 				ModTime:  info.ModTime(),
 			})
 		}
@@ -152,26 +168,32 @@ func findPlans(cfg *Config, repo RepoConfig, wts []Worktree) ([]Plan, error) {
 	return plans, nil
 }
 
-func planApproved(content []byte) bool {
+const (
+	planApproved = "approved"
+	planBacklog  = "backlog"
+)
+
+// planStatus returns the lowercased status field of the plan's front matter, or "" when there is none.
+func planStatus(content []byte) string {
 	sc := bufio.NewScanner(bytes.NewReader(content))
 	if !sc.Scan() || strings.TrimSpace(sc.Text()) != "---" {
-		return false
+		return ""
 	}
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "---" {
-			return false
+			return ""
 		}
 		k, v, ok := strings.Cut(line, ":")
 		if ok && strings.TrimSpace(k) == "status" {
-			return strings.EqualFold(strings.Trim(strings.TrimSpace(v), `"'`), "approved")
+			return strings.ToLower(strings.Trim(strings.TrimSpace(v), `"'`))
 		}
 	}
-	return false
+	return ""
 }
 
-// approvePlan sets status: approved in the plan's front matter, adding the field or the whole block when missing.
-func approvePlan(content []byte) []byte {
+// setPlanStatus sets status in the plan's front matter, adding the field or the whole block when missing.
+func setPlanStatus(content []byte, status string) []byte {
 	lines := strings.SplitAfter(string(content), "\n")
 	nl := "\n"
 	if strings.HasSuffix(lines[0], "\r\n") {
@@ -186,21 +208,21 @@ func approvePlan(content []byte) []byte {
 		}
 	}
 	if end == 0 {
-		return []byte("---" + nl + "status: approved" + nl + "---" + nl + string(content))
+		return []byte("---" + nl + "status: " + status + nl + "---" + nl + string(content))
 	}
 	for i := 1; i < end; i++ {
 		if k, _, ok := strings.Cut(lines[i], ":"); ok && strings.TrimSpace(k) == "status" {
-			lines[i] = k + ": approved" + nl
+			lines[i] = k + ": " + status + nl
 			return []byte(strings.Join(lines, ""))
 		}
 	}
-	return []byte(lines[0] + "status: approved" + nl + strings.Join(lines[1:], ""))
+	return []byte(lines[0] + "status: " + status + nl + strings.Join(lines[1:], ""))
 }
 
 // listWindows returns every tmux window once, skipping the linked sessions taskboard attaches through;
 // Key is set only for windows named after a ticket.
 func listWindows(ctx context.Context, cfg *Config) []Session {
-	out, err := runCmd(ctx, "", "tmux", "list-windows", "-a", "-F", "#{session_name}:#{window_index}\t#{window_name}\t#{window_id}\t#{"+linkedMark+"}")
+	out, err := runCmd(ctx, "", "tmux", "list-windows", "-a", "-F", "#{session_name}:#{window_index}\t#{window_name}\t#{window_id}\t#{"+linkedMark+"}\t#{"+repoMark+"}")
 	if err != nil {
 		// tmux exits non-zero when no server is running, which just means no sessions.
 		return nil
@@ -211,10 +233,10 @@ func listWindows(ctx context.Context, cfg *Config) []Session {
 func parseWindows(cfg *Config, out []byte) []Session {
 	var windows []Session
 	seen := map[string]bool{}
-	// Only newlines are trimmed: the last field is empty for unmarked sessions, and TrimSpace would eat its tab.
+	// Only newlines are trimmed: the last field is empty for unmarked windows, and TrimSpace would eat its tab.
 	for line := range strings.SplitSeq(strings.TrimRight(string(out), "\r\n"), "\n") {
 		f := strings.Split(line, "\t")
-		if len(f) != 4 || f[3] != "" || seen[f[2]] {
+		if len(f) != 5 || f[3] != "" || seen[f[2]] {
 			continue
 		}
 		seen[f[2]] = true
@@ -222,6 +244,7 @@ func parseWindows(cfg *Config, out []byte) []Session {
 			Key:    cfg.findKey(f[1]),
 			Target: f[0],
 			Name:   f[1],
+			Repo:   f[4],
 		})
 	}
 	return windows

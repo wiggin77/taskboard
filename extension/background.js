@@ -53,20 +53,23 @@ async function reloadFor(sender, version) {
 
 const slotKey = slot => "slot:" + slot;
 
-async function findTab(slot, url) {
+// Only the board's own window is searched, so a tab never opens in, or switches to, some other window.
+async function findTab(slot, url, windowId) {
   const key = slotKey(slot);
   const id = (await api.storage.session.get(key))[key];
   if (id !== undefined) {
-    try { return await api.tabs.get(id); } catch {}
+    try {
+      const tab = await api.tabs.get(id);
+      if (tab.windowId === windowId) return tab;
+    } catch {}
   }
-  const tab = (await api.tabs.query({})).find(t => t.url === url);
+  const tab = (await api.tabs.query({ windowId })).find(t => t.url === url);
   if (tab) await api.storage.session.set({ [key]: tab.id });
   return tab;
 }
 
-async function findGroup(title, windowId, anyWindow) {
-  const groups = (await api.tabGroups.query({})).filter(g => g.title === title);
-  return groups.find(g => g.windowId === windowId) ?? (anyWindow ? groups[0] : undefined);
+async function findGroup(title, windowId) {
+  return (await api.tabGroups.query({ windowId })).find(g => g.title === title);
 }
 
 async function joinGroup(tab, title, group) {
@@ -79,27 +82,24 @@ async function joinGroup(tab, title, group) {
 }
 
 async function open({ url, group: title, slot }, board) {
-  const existing = await findTab(slot, url);
-  if (existing) {
-    await api.tabs.update(existing.id, { active: true });
-    await api.windows.update(existing.windowId, { focused: true });
+  const { switchToTab } = await api.storage.local.get("switchToTab");
+  const windowId = board.windowId;
+  let tab = await findTab(slot, url, windowId);
+  if (tab) {
     // A tab the user moved to another group stays there.
-    if (existing.groupId === NO_GROUP) {
-      await joinGroup(existing, title, await findGroup(title, existing.windowId, false));
+    if (tab.groupId === NO_GROUP) await joinGroup(tab, title, await findGroup(title, windowId));
+  } else {
+    const group = await findGroup(title, windowId);
+    const props = { url, windowId, active: switchToTab === true };
+    if (group) {
+      const members = (await api.tabs.query({ windowId })).filter(t => t.groupId === group.id);
+      props.index = Math.max(...members.map(t => t.index)) + 1;
     }
-    return;
+    tab = await api.tabs.create(props);
+    await api.storage.session.set({ [slotKey(slot)]: tab.id });
+    await joinGroup(tab, title, group);
   }
-  const group = await findGroup(title, board.windowId, true);
-  const windowId = group?.windowId ?? board.windowId;
-  const props = { url, windowId, active: true };
-  if (group) {
-    const members = (await api.tabs.query({ windowId })).filter(t => t.groupId === group.id);
-    props.index = Math.max(...members.map(t => t.index)) + 1;
-  }
-  const tab = await api.tabs.create(props);
-  await api.storage.session.set({ [slotKey(slot)]: tab.id });
-  await joinGroup(tab, title, group);
-  if (windowId !== board.windowId) await api.windows.update(windowId, { focused: true });
+  if (switchToTab === true) await api.tabs.update(tab.id, { active: true });
 }
 
 let opening = Promise.resolve();

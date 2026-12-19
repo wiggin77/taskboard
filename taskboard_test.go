@@ -21,16 +21,90 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"software.sslmate.com/src/go-pkcs12"
 )
+
+func TestMain(m *testing.M) {
+	runCommand = func(_ context.Context, _ string, name string, args ...string) ([]byte, error) {
+		return nil, fmt.Errorf("test ran %s %s without a fake", name, strings.Join(args, " "))
+	}
+	startCommand = func(cmd *exec.Cmd) error {
+		return fmt.Errorf("test started %s without a fake", strings.Join(cmd.Args, " "))
+	}
+	attachPTY = func(linked string) (*os.File, func(), error) {
+		return nil, nil, fmt.Errorf("test attached to %s without a fake", linked)
+	}
+	os.Exit(m.Run())
+}
+
+type cmdCall struct {
+	Dir  string
+	Name string
+	Args []string
+}
+
+func (c cmdCall) String() string { return c.Name + " " + strings.Join(c.Args, " ") }
+
+type fakeCmds struct {
+	mu     sync.Mutex
+	calls  []cmdCall
+	handle func(cmdCall) ([]byte, error)
+}
+
+// fakeCommands answers runCmd with handle for the rest of the test and records every call.
+func fakeCommands(t *testing.T, handle func(cmdCall) ([]byte, error)) *fakeCmds {
+	t.Helper()
+	f := &fakeCmds{handle: handle}
+	prev := runCommand
+	runCommand = func(_ context.Context, dir, name string, args ...string) ([]byte, error) {
+		c := cmdCall{dir, name, args}
+		f.mu.Lock()
+		f.calls = append(f.calls, c)
+		f.mu.Unlock()
+		return f.handle(c)
+	}
+	t.Cleanup(func() { runCommand = prev })
+	return f
+}
+
+func (f *fakeCmds) ran() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.calls))
+	for i, c := range f.calls {
+		out[i] = c.String()
+	}
+	return out
+}
+
+func (f *fakeCmds) ranMatching(prefix string) []string {
+	var out []string
+	for _, c := range f.ran() {
+		if strings.HasPrefix(c, prefix) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (f *fakeCmds) reset() {
+	f.mu.Lock()
+	f.calls = nil
+	f.mu.Unlock()
+}
 
 func testConfig(t *testing.T) *Config {
 	t.Helper()
@@ -100,6 +174,7 @@ func TestStageFor(t *testing.T) {
 		{"draft plan", Task{Plan: &Plan{}}, StagePlanning},
 		{"draft plan with session", Task{Plan: &Plan{}, Session: &Session{}}, StagePlanning},
 		{"approved plan with session", Task{Plan: &Plan{Approved: true}, Session: &Session{}}, StageCoding},
+		{"backlog plan with session", Task{Plan: &Plan{Backlog: true}, Session: &Session{}}, StagePlanBacklog},
 		{"worktree only", Task{Worktree: &Worktree{}}, StageCoding},
 		{"draft PR", Task{PR: &PR{State: "OPEN", Draft: true, CI: CIFailing}}, StageCoding},
 		{"open PR", Task{PR: &PR{State: "OPEN", Review: "REVIEW_REQUIRED", CI: CIPassing}}, StageInReview},
@@ -112,17 +187,17 @@ func TestStageFor(t *testing.T) {
 		{"your review requested, ci failing", Task{PR: &PR{State: "OPEN", CI: CIFailing, ReviewRequested: true}}, StageCIFailing},
 		{"assigned, changes requested", Task{PR: &PR{State: "OPEN", Review: "CHANGES_REQUESTED", CI: CIPassing, Assigned: true}}, StageAwaitingChanges},
 		{"assigned, changes requested, review re-requested", Task{PR: &PR{State: "OPEN", Review: "CHANGES_REQUESTED", CI: CIPassing, Assigned: true, ReviewRequested: true}}, StageReviewRequested},
-		{"merged, jira open", Task{PR: &PR{State: "MERGED"}}, StageMergedJiraPending},
-		{"merged, jira done", Task{PR: &PR{State: "MERGED"}, JiraDone: true}, StageDone},
-		{"merged, jira not found", Task{PR: &PR{State: "MERGED"}, JiraMissing: true}, StageDone},
+		{"merged, jira open", Task{PR: &PR{State: "MERGED"}}, StageMergedTicketOpen},
+		{"merged, jira done", Task{PR: &PR{State: "MERGED"}, TicketDone: true}, StageDone},
+		{"merged, jira not found", Task{PR: &PR{State: "MERGED"}, TicketMissing: true}, StageDone},
 		{"merged, no ticket", Task{PR: &PR{State: "MERGED"}, NoTicket: true}, StageDone},
-		{"merged, leftover worktree", Task{PR: &PR{State: "MERGED"}, JiraDone: true, Worktree: &Worktree{}}, StageCleanup},
-		{"done ticket, open session", Task{JiraDone: true, Session: &Session{}}, StageCleanup},
-		{"done ticket, main checkout on its branch", Task{JiraDone: true, Worktree: &Worktree{Main: true}}, StageDone},
-		{"done ticket, main checkout and open session", Task{JiraDone: true, Worktree: &Worktree{Main: true}, Session: &Session{}}, StageCleanup},
-		{"merged, jira open, leftover worktree", Task{PR: &PR{State: "MERGED"}, Worktree: &Worktree{}}, StageMergedJiraPending},
-		{"open PR, jira not found", Task{PR: &PR{State: "OPEN"}, JiraMissing: true}, StageInReview},
-		{"open PR beats done ticket", Task{PR: &PR{State: "OPEN"}, JiraDone: true}, StageInReview},
+		{"merged, leftover worktree", Task{PR: &PR{State: "MERGED"}, TicketDone: true, Worktree: &Worktree{}}, StageCleanup},
+		{"done ticket, open session", Task{TicketDone: true, Session: &Session{}}, StageCleanup},
+		{"done ticket, main checkout on its branch", Task{TicketDone: true, Worktree: &Worktree{Main: true}}, StageDone},
+		{"done ticket, main checkout and open session", Task{TicketDone: true, Worktree: &Worktree{Main: true}, Session: &Session{}}, StageCleanup},
+		{"merged, jira open, leftover worktree", Task{PR: &PR{State: "MERGED"}, Worktree: &Worktree{}}, StageMergedTicketOpen},
+		{"open PR, jira not found", Task{PR: &PR{State: "OPEN"}, TicketMissing: true}, StageInReview},
+		{"open PR beats done ticket", Task{PR: &PR{State: "OPEN"}, TicketDone: true}, StageInReview},
 	}
 	for _, c := range cases {
 		if got := stageFor(&c.task); got != c.want {
@@ -135,7 +210,7 @@ func TestBuildTasks(t *testing.T) {
 	cfg := testConfig(t)
 	now := time.Now()
 	tasks := buildTasks(cfg, sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Summary: "Ticket one", Status: "In Progress"},
 			"MM-2": {Key: "MM-2", Summary: "Ticket two", Status: "To Do"},
 		},
@@ -182,7 +257,7 @@ func TestBuildTasks(t *testing.T) {
 func TestAssignedPRs(t *testing.T) {
 	now := time.Now()
 	tasks := buildTasks(testConfig(t), sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Summary: "Part 2 delegated", Status: "In Progress"},
 			"MM-2": {Key: "MM-2", Summary: "Delegated", Status: "In Progress"},
 			"MM-3": {Key: "MM-3", Summary: "Both open", Status: "In Progress"},
@@ -541,18 +616,19 @@ func TestViewPRs(t *testing.T) {
 		return []byte(`{"data": {"v0": {"pullRequest": {"title": "MM-9 Fix", "url": "https://github.com/mattermost/mattermost/pull/5",
 			"headRefName": "MM-8-fix", "body": "Follows MM-7", "state": "MERGED", "author": {"login": "someone"}}}, "v1": null}, "errors": [{"message": "Could not resolve to a Repository"}]}`), fmt.Errorf("gh: exit status 1")
 	}
-	views, gone, err := viewPRs(context.Background(), post, testConfig(t), links)
+	found, err := viewGitHub(context.Background(), post, testConfig(t), links, nil)
+	views, gone := found.prs, found.gonePRs
 	if err == nil {
 		t.Error("want the failed lookup reported")
 	}
 	if len(gone) != 1 || !gone["u6"] {
 		t.Errorf("gone = %v, want the PR GitHub couldn't resolve", gone)
 	}
-	if !strings.Contains(gotQuery, "pullRequest(number: 5)") || !strings.Contains(gotQuery, "headRefName") || gotVars["o1"] != "mattermost" || gotVars["n1"] != "gone" {
+	if !strings.Contains(gotQuery, "pullRequest(number: 5)") || !strings.Contains(gotQuery, "headRefName") || gotVars["ov1"] != "mattermost" || gotVars["nv1"] != "gone" {
 		t.Errorf("query %s vars %v", gotQuery, gotVars)
 	}
 	v, ok := views["u5"]
-	if len(views) != 1 || !ok || v.State != "MERGED" || v.Author != "someone" || v.Key != "MM-8" || v.JiraURL != "https://example.atlassian.net/browse/MM-8" || v.URL != "https://github.com/mattermost/mattermost/pull/5" {
+	if len(views) != 1 || !ok || v.State != "MERGED" || v.Author != "someone" || v.Key != "MM-8" || v.TicketURL != "https://example.atlassian.net/browse/MM-8" || v.URL != "https://github.com/mattermost/mattermost/pull/5" {
 		t.Errorf("views = %+v", views)
 	}
 }
@@ -593,6 +669,7 @@ func TestReviewRowsForTaskPRs(t *testing.T) {
 		{Repo: "mattermost/mattermost", Number: 15, Role: RoleRequested, Review: &Review{Worktree: &Worktree{}}},
 		{Repo: "mattermost/mattermost", Number: 16, Role: RoleRequested},
 		{Repo: "mattermost/mattermost", Number: 17, Role: RoleRequested},
+		{Repo: "mattermost/mattermost", Number: 18, Role: RoleRequested, Review: &Review{Worktree: &Worktree{}}},
 	}
 	prs := []PR{
 		{Repo: "mattermost/mattermost", Number: 12},
@@ -601,9 +678,10 @@ func TestReviewRowsForTaskPRs(t *testing.T) {
 		{Repo: "mattermost/mattermost", Number: 15},
 		{Repo: "mattermost/mattermost", Number: 16, Draft: true, ReviewRequested: true},
 		{Repo: "mattermost/mattermost", Number: 17, Draft: true},
+		{Repo: "mattermost/mattermost", Number: 18},
 	}
 
-	tasks := []Task{{PR: &prs[0]}, {PR: &prs[2]}, {PR: &prs[3]}, {PR: &prs[4]}, {PR: &prs[5]}}
+	tasks := []Task{{PR: &prs[0]}, {PR: &prs[2]}, {PR: &prs[3]}, {PR: &prs[4]}, {PR: &prs[5]}, {PR: &prs[6], NoTicket: true}}
 	numbers := func(links []PRLink) []int {
 		var got []int
 		for _, l := range links {
@@ -612,7 +690,12 @@ func TestReviewRowsForTaskPRs(t *testing.T) {
 		return got
 	}
 	if got, want := numbers(withoutTaskPRs(slices.Clone(links), tasks, "wiggin77")), []int{13, 12, 15, 16}; !slices.Equal(got, want) {
-		t.Errorf("rows kept %v, want %v: drop rows for PRs a task shows, keep other PRs' rows, rows with a review session and drafts requesting you", got, want)
+		t.Errorf("rows kept %v, want %v: drop rows for PRs a task shows, keep other PRs' rows, rows with a review session (unless the task is ticketless) and drafts requesting you", got, want)
+	}
+	leftovers := []PRLink{{Repo: "Mattermost/Mattermost", Number: 18}, {Repo: "mattermost/mattermost", Number: 19}, {Repo: "mattermost/mattermost", Number: 20}}
+	keyed := []PR{prs[6], {Repo: "mattermost/mattermost", Number: 19, Key: "MM-19"}}
+	if got, want := numbers(withoutPRSessions(leftovers, keyed)), []int{19, 20}; !slices.Equal(got, want) {
+		t.Errorf("leftovers kept %v, want %v: a ticketless PR's task shows its session", got, want)
 	}
 	if got, want := numbers(withoutTaskPRs(slices.Clone(links), tasks, "")), numbers(links); !slices.Equal(got, want) {
 		t.Errorf("rows kept %v, want all %v while the GitHub login is unknown", got, want)
@@ -620,9 +703,9 @@ func TestReviewRowsForTaskPRs(t *testing.T) {
 }
 
 func TestParseWorktrees(t *testing.T) {
-	out := []byte("worktree /src/mm\nHEAD abc\nbranch refs/heads/master\n\nworktree /src/mm-wt/MM-5\nHEAD def\nbranch refs/heads/MM-5-fix\n\nworktree /src/detached\nHEAD 123\ndetached\n")
+	out := []byte("worktree /src/mm\nHEAD abc\nbranch refs/heads/master\n\nworktree /src/mm-wt/MM-5\nHEAD def\nbranch refs/heads/MM-5-fix\n\nworktree /src/detached\nHEAD 123\ndetached\n\nworktree /src/mm-wt/MM-6\nHEAD 456\nbranch refs/heads/MM-6-gone\nprunable gitdir file points to non-existent location\n")
 	wts := parseWorktrees(out)
-	if len(wts) != 3 {
+	if len(wts) != 4 {
 		t.Fatalf("got %d worktrees", len(wts))
 	}
 	if wts[1].Path != "/src/mm-wt/MM-5" || wts[1].Branch != "MM-5-fix" {
@@ -634,25 +717,29 @@ func TestParseWorktrees(t *testing.T) {
 	if !wts[0].Main || wts[1].Main || wts[2].Main {
 		t.Error("only the first worktree is the main checkout")
 	}
+	if wts[1].Missing || !wts[3].Missing || wts[3].Branch != "MM-6-gone" {
+		t.Errorf("only a prunable worktree is missing: %+v, %+v", wts[1], wts[3])
+	}
 }
 
-func TestPlanApproved(t *testing.T) {
-	cases := map[string]bool{
-		"---\nstatus: approved\n---\n# Plan":       true,
-		"---\ntitle: x\nstatus: \"Approved\"\n---": true,
-		"---\nstatus: draft\n---\n":                false,
-		"# Plan\nstatus: approved\n":               false,
-		"---\ntitle: x\n---\nstatus: approved\n":   false,
-		"":                                         false,
+func TestPlanStatus(t *testing.T) {
+	cases := map[string]string{
+		"---\nstatus: approved\n---\n# Plan":       "approved",
+		"---\ntitle: x\nstatus: \"Approved\"\n---": "approved",
+		"---\nstatus: Backlog\n---\n":              "backlog",
+		"---\nstatus: draft\n---\n":                "draft",
+		"# Plan\nstatus: approved\n":               "",
+		"---\ntitle: x\n---\nstatus: approved\n":   "",
+		"":                                         "",
 	}
 	for in, want := range cases {
-		if got := planApproved([]byte(in)); got != want {
-			t.Errorf("planApproved(%q) = %v, want %v", in, got, want)
+		if got := planStatus([]byte(in)); got != want {
+			t.Errorf("planStatus(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-func TestApprovePlan(t *testing.T) {
+func TestSetPlanStatus(t *testing.T) {
 	cases := map[string]string{
 		"# Plan\n":                        "---\nstatus: approved\n---\n# Plan\n",
 		"":                                "---\nstatus: approved\n---\n",
@@ -663,13 +750,16 @@ func TestApprovePlan(t *testing.T) {
 		"---\nstatus: draft\n":                    "---\nstatus: approved\n---\n---\nstatus: draft\n",
 	}
 	for in, want := range cases {
-		got := approvePlan([]byte(in))
+		got := setPlanStatus([]byte(in), planApproved)
 		if string(got) != want {
-			t.Errorf("approvePlan(%q) = %q, want %q", in, got, want)
+			t.Errorf("setPlanStatus(%q) = %q, want %q", in, got, want)
 		}
-		if !planApproved(got) {
-			t.Errorf("approvePlan(%q) is not approved", in)
+		if planStatus(got) != planApproved {
+			t.Errorf("setPlanStatus(%q) is not approved", in)
 		}
+	}
+	if got := setPlanStatus([]byte("---\nstatus: approved\n---\n"), planBacklog); string(got) != "---\nstatus: backlog\n---\n" {
+		t.Errorf("backlog = %q", got)
 	}
 }
 
@@ -726,20 +816,71 @@ func TestApproveEndpoint(t *testing.T) {
 	if code := do("/approve/MM-1", local, hash); code != http.StatusNoContent {
 		t.Fatalf("approve: %d, want 204", code)
 	}
-	if got, _ := os.ReadFile(plan); !planApproved(got) {
-		t.Errorf("plan not approved: %q", got)
+	approved, _ := os.ReadFile(plan)
+	if planStatus(approved) != planApproved {
+		t.Errorf("plan not approved: %q", approved)
+	}
+	board.snap.Tasks[0].Plan.Approved = true
+	if p := page(local); strings.Contains(p, `id="approve"`) || !strings.Contains(p, `id="backlog"`) {
+		t.Error("an approved plan's page should offer Backlog but not Approve")
+	}
+	if code := do("/backlog/MM-1", local, planHash(approved)); code != http.StatusNoContent {
+		t.Fatalf("backlog: %d, want 204", code)
+	}
+	if got, _ := os.ReadFile(plan); planStatus(got) != planBacklog {
+		t.Errorf("plan not in backlog: %q", got)
 	}
 }
 
 func TestParseWindows(t *testing.T) {
 	cfg := testConfig(t)
-	out := []byte("tb-1a2b:0\tMM-1\t@0\t1\nwork:0\tMM-1\t@0\t\nwork:1\tnotes\t@1\t\nmine:1\tnotes\t@1\t\n")
+	out := []byte("tb-1a2b:0\tMM-1\t@0\t1\t\nwork:0\tMM-1\t@0\t\t\nwork:1\tnotes\t@1\t\t\nmine:1\tnotes\t@1\t\t\nwork:2\tmattermost-x\t@2\t\tmattermost/mattermost\n")
 	got := parseWindows(cfg, out)
-	if len(got) != 2 || got[0].Target != "work:0" || got[0].Key != "MM-1" || got[1].Target != "work:1" || got[1].Key != "" {
+	if len(got) != 3 || got[0].Target != "work:0" || got[0].Key != "MM-1" || got[1].Target != "work:1" || got[1].Key != "" || got[1].Repo != "" {
 		t.Errorf("windows = %+v; want each window once, from unmarked sessions", got)
 	}
-	if got := parseWindows(cfg, []byte("work:0\tnotes\t@0\t\nwork:1\tMM-2\t@1\t\n")); len(got) != 2 || got[1].Key != "MM-2" {
+	if len(got) == 3 && got[2].Repo != "mattermost/mattermost" {
+		t.Errorf("repo session window = %+v, want its repo from the marker", got[2])
+	}
+	if got := parseWindows(cfg, []byte("work:0\tnotes\t@0\t\t\nwork:1\tMM-2\t@1\t\t\n")); len(got) != 2 || got[1].Key != "MM-2" {
 		t.Errorf("the last window must not be dropped: %+v", got)
+	}
+}
+
+func TestRepoSession(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.WorktreeDir = "/wt"
+	r := RepoConfig{Name: "mattermost/mattermost", Path: "/src/mattermost"}
+	p, window, err := repoSession(cfg, r, "fix-flaky.test_2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := StartPlan{Mode: StartNew, Repo: r.Name, Path: "/wt/mattermost-fix-flaky.test_2", Branch: "fix-flaky.test_2"}
+	if !reflect.DeepEqual(p, want) || window != "mattermost-fix-flaky.test_2" {
+		t.Errorf("plan = %+v, window %q; want %+v, mattermost-fix-flaky.test_2", p, window, want)
+	}
+	for _, name := range []string{"", "-x", ".x", "a/b", "a b", "a:b", strings.Repeat("a", maxBranchLen+1), "mm-123-x", "pr12"} {
+		if _, _, err := repoSession(cfg, r, name); err == nil {
+			t.Errorf("repoSession(%q) should fail", name)
+		}
+	}
+}
+
+func TestRepoRows(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Repos = []RepoConfig{{Name: "o/b", Path: "/src/b"}, {Name: "o/remote"}, {Name: "o/a", Path: "/src/a"}}
+	windows := []Session{
+		{Name: "a-one", Repo: "o/a"},
+		{Name: "a-hand", Target: "work:1"},
+		{Name: "gone-x", Repo: "o/gone"},
+		{Name: "a-two", Repo: "O/A"},
+	}
+	got := repoRows(cfg, windows)
+	if len(got) != 2 || got[0].Name != "o/b" || got[0].Checkout != "b" || len(got[0].Windows) != 0 || got[1].Name != "o/a" {
+		t.Fatalf("rows = %+v; want the local repos in config order", got)
+	}
+	if len(got[1].Windows) != 2 || got[1].Windows[0].Name != "a-one" || got[1].Windows[1].Name != "a-two" {
+		t.Errorf("o/a windows = %+v; want only its marked windows", got[1].Windows)
 	}
 }
 
@@ -782,7 +923,7 @@ func TestDecodeIssues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []JiraIssue{
+	want := []Ticket{
 		{Key: "MM-71003", Summary: "Plugin fix", Status: "Closed", Done: true},
 		{Key: "MM-2", Summary: "Other", Status: "In Progress"},
 	}
@@ -838,11 +979,11 @@ func TestMergePRLinks(t *testing.T) {
 			t.Errorf("reviews[%d].Key = %q, want %q", i, reviews[i].Key, key)
 		}
 	}
-	if want := cfg.issueURL("MM-10"); reviews[0].JiraURL != want {
-		t.Errorf("reviews[0].JiraURL = %q, want %q", reviews[0].JiraURL, want)
+	if want := cfg.issueURL("MM-10"); reviews[0].TicketURL != want {
+		t.Errorf("reviews[0].TicketURL = %q, want %q", reviews[0].TicketURL, want)
 	}
-	if reviews[2].JiraURL != "" {
-		t.Errorf("reviews[2].JiraURL = %q, want none", reviews[2].JiraURL)
+	if reviews[2].TicketURL != "" {
+		t.Errorf("reviews[2].TicketURL = %q, want none", reviews[2].TicketURL)
 	}
 	check("others", others, []want{{2, RoleRequested}, {4, RoleAuthor}, {6, RoleReviewed}})
 }
@@ -874,8 +1015,8 @@ func TestPRKeys(t *testing.T) {
 		if c.link != "" {
 			wantURL = cfg.issueURL(c.link)
 		}
-		if l.JiraURL != wantURL {
-			t.Errorf("%s: link JiraURL %q, want %q", c.name, l.JiraURL, wantURL)
+		if l.TicketURL != wantURL {
+			t.Errorf("%s: link TicketURL %q, want %q", c.name, l.TicketURL, wantURL)
 		}
 		if got := n.pr(cfg, "a/b").Key; got != c.task {
 			t.Errorf("%s: task PR key %q, want %q", c.name, got, c.task)
@@ -885,6 +1026,9 @@ func TestPRKeys(t *testing.T) {
 
 func TestPRFragmentsFetchKeyFields(t *testing.T) {
 	for kind, f := range prFragments {
+		if prKind(kind) == issueKind {
+			continue
+		}
 		fields := strings.Fields(f.fields)
 		for _, want := range []string{"headRefName", "title"} {
 			if !slices.Contains(fields, want) {
@@ -1111,7 +1255,7 @@ func TestTaskOrderNewestFirst(t *testing.T) {
 	now := time.Now()
 	ago := func(h int) time.Time { return now.Add(-time.Duration(h) * time.Hour) }
 	tasks := buildTasks(testConfig(t), sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Updated: ago(1)},
 			"MM-2": {Key: "MM-2", Updated: ago(48)},
 			"MM-3": {Key: "MM-3"},
@@ -1184,7 +1328,7 @@ func TestDoneWindow(t *testing.T) {
 	now := time.Now()
 	daysAgo := func(d int) time.Time { return now.AddDate(0, 0, -d) }
 	tasks := buildTasks(testConfig(t), sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-1": {Key: "MM-1", Done: true, Updated: daysAgo(1)},
 			"MM-2": {Key: "MM-2", Done: true, Updated: daysAgo(1)},
 			"MM-3": {Key: "MM-3", Done: true, Updated: daysAgo(90)},
@@ -1379,6 +1523,11 @@ func TestSnapshotVersion(t *testing.T) {
 	snap.Tasks[0].PR.CI = CIFailing
 	if got := snapshotVersion(snap); got == v {
 		t.Error("version should change when a task changes")
+	}
+	v = snapshotVersion(snap)
+	snap.Repos = []RepoRow{{Name: "o/r", Windows: []Session{{Name: "r-x", Repo: "o/r"}}}}
+	if got := snapshotVersion(snap); got == v {
+		t.Error("version should change when a repo session opens")
 	}
 }
 
@@ -1626,6 +1775,8 @@ func TestStartPlan(t *testing.T) {
 	}{
 		{"existing worktree resumes", Task{Key: "MM-1", Worktree: &Worktree{Repo: "mattermost/mattermost", Path: "/wt/x", Branch: "MM-1-x"}, PR: openPR},
 			nil, StartPlan{Mode: StartResume, Repo: "mattermost/mattermost", Path: "/wt/x", Branch: "MM-1-x"}},
+		{"deleted worktree is restored in place", Task{Key: "MM-1", Worktree: &Worktree{Repo: "mattermost/mattermost", Path: "/wt/x", Branch: "MM-1-x", Missing: true}},
+			map[string][]string{"mattermost/mattermost": {"MM-1-x"}}, StartPlan{Mode: StartRestore, Repo: "mattermost/mattermost", Path: "/wt/x", Branch: "MM-1-x"}},
 		{"local branch", Task{Key: "MM-1"}, map[string][]string{"mattermost/mattermost": {"master", "mm-1-old"}},
 			StartPlan{Mode: StartBranch, Repo: "mattermost/mattermost", Path: "/src/mattermost-MM-1", Branch: "mm-1-old"}},
 		{"PR repo's branch wins", Task{Key: "MM-1", PR: openPR}, map[string][]string{"mattermost/mattermost": {"MM-1-a"}, "mattermost/mmetl": {"MM-1-b"}},
@@ -1648,6 +1799,16 @@ func TestStartPlan(t *testing.T) {
 		}
 	}
 
+	ticketless := Task{Key: "mattermost/mmetl#7", NoTicket: true, PR: openPR}
+	branches := map[string][]string{"mattermost/mmetl": {"fix-import"}}
+	if got, err := startPlan(cfg, ticketless, branches); err != nil || !reflect.DeepEqual(got, StartPlan{Mode: StartPR, Repo: "mattermost/mmetl", Path: "/src/mmetl-pr7", Branch: "fix-import", PR: 7}) {
+		t.Errorf("ticketless PR: %+v, %v; want its PR checked out in a worktree named after it", got, err)
+	}
+	ticketless.PR = &PR{Repo: "mattermost/logr", Number: 3, State: "OPEN"}
+	if _, err := startPlan(cfg, ticketless, nil); err == nil {
+		t.Error("a ticketless PR in a repo without a checkout should be an error")
+	}
+
 	cfg.WorktreeDir = "/wt"
 	if got, _ := startPlan(cfg, Task{Key: "MM-2"}, nil); got.Path != "/wt/mattermost-MM-2" {
 		t.Errorf("with worktree_dir: path = %s", got.Path)
@@ -1655,6 +1816,48 @@ func TestStartPlan(t *testing.T) {
 	cfg.Repos = []RepoConfig{{Name: "mattermost/logr"}}
 	if _, err := startPlan(cfg, Task{Key: "MM-2"}, nil); err == nil {
 		t.Error("no local checkout should be an error")
+	}
+}
+
+func TestTicketlessPRSessions(t *testing.T) {
+	cfg := sessionConfig(t)
+	s := sources{
+		prs: []PR{
+			{Repo: "mattermost/mmetl", Number: 7, State: "OPEN", Branch: "fix-import"},
+			{Repo: "mattermost/mmetl", Number: 8, State: "OPEN"},
+			{Repo: "mattermost/logr", Number: 3, State: "OPEN"},
+		},
+		worktrees: []Worktree{
+			{Repo: "mattermost/mmetl", Path: "/src/mmetl", Branch: "master", Main: true},
+			{Repo: "mattermost/mmetl", Path: "/src/mmetl-pr7", Branch: "fix-import"},
+			{Repo: "mattermost/mattermost", Path: "/src/mattermost-pr8"},
+		},
+		sessions: []Session{
+			{Name: "mmetl-pr7", Target: "w:1"},
+			{Name: "mmetl-pr8", Repo: "mattermost/mmetl", Target: "w:2"},
+			{Name: "notes", Target: "w:3"},
+		},
+	}
+	tasks := buildTasks(cfg, s, time.Now())
+	byKey := map[string]Task{}
+	for _, task := range tasks {
+		byKey[task.Key] = task
+	}
+	if len(tasks) != 3 {
+		t.Fatalf("tasks = %+v, want one per PR and none for keyless windows", tasks)
+	}
+	if got := byKey["mattermost/mmetl#7"]; got.SessionID() != "mmetl-pr7" || got.Worktree == nil || got.Worktree.Path != "/src/mmetl-pr7" || got.Session == nil || got.Session.Target != "w:1" || got.CanStart() {
+		t.Errorf("PR 7 should have its worktree and window: %+v", got)
+	}
+	if got := byKey["mattermost/mmetl#8"]; got.SessionID() != "mmetl-pr8" || got.Worktree != nil || got.Session != nil || !got.CanStart() {
+		t.Errorf("PR 8 should be startable, with no other repo's worktree or repo session joined: %+v", got)
+	}
+	if got := byKey["mattermost/logr#3"]; got.SessionID() != "" || got.CanStart() {
+		t.Errorf("a PR in a repo without a checkout cannot start a session: %+v", got)
+	}
+	merged := Task{NoTicket: true, PRSession: "mmetl-pr9", PR: &PR{State: "MERGED"}, Stage: StageInReview}
+	if merged.CanStart() {
+		t.Error("a merged ticketless PR should not start a session")
 	}
 }
 
@@ -1925,14 +2128,14 @@ func TestAttachReviews(t *testing.T) {
 func TestReviewCommand(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.AgentCommand, cfg.AgentResume = "claude {key}", ""
-	if got := reviewCommand(cfg, false); got != "claude " {
+	if got := keylessCommand(cfg, false); got != "claude " {
 		t.Errorf("start: %q", got)
 	}
-	if got := reviewCommand(cfg, true); got != "claude " {
+	if got := keylessCommand(cfg, true); got != "claude " {
 		t.Errorf("resume falls back to the agent command: %q", got)
 	}
 	cfg.AgentResume = "claude --continue"
-	if got := reviewCommand(cfg, true); got != "claude --continue" {
+	if got := keylessCommand(cfg, true); got != "claude --continue" {
 		t.Errorf("resume: %q", got)
 	}
 }
@@ -2000,6 +2203,13 @@ func TestControls(t *testing.T) {
 	if c := prControls(PRLink{ReviewName: "mm-pr1", Role: RoleLeftover, Review: &Review{Worktree: &Worktree{}}}, local); c.Start != "" || c.Clean == "" {
 		t.Errorf("leftover review: %+v", c)
 	}
+	pr := &PR{Repo: "mattermost/mmetl", Number: 7, State: "OPEN"}
+	if c := taskControls(Task{Key: "mattermost/mmetl#7", NoTicket: true, PRSession: "mmetl-pr7", PR: pr, Stage: StageInReview}, local); c.ID != "mmetl-pr7" || c.Start != "Start session" || c.WebStart != "/term/mmetl-pr7?start=1" || c.Group != "mattermost/mmetl#7" {
+		t.Errorf("ticketless PR: %+v", c)
+	}
+	if c := taskControls(Task{Key: "mattermost/logr#3", NoTicket: true, PR: pr, Stage: StageInReview}, local); c.ID != "" {
+		t.Errorf("ticketless PR without a local checkout: %+v", c)
+	}
 	if c := taskControls(Task{Key: "MM-1", Stage: StageTicket}, indexData{}); c.Group != "MM-1" {
 		t.Errorf("task tab group: %+v", c)
 	}
@@ -2008,6 +2218,86 @@ func TestControls(t *testing.T) {
 	}
 	if c := prControls(PRLink{Repo: "o/r", Number: 1, ReviewName: "r-pr1", Role: RoleRequested}, remote); c.Group != "o/r#1" {
 		t.Errorf("review of a PR without a ticket: %+v", c)
+	}
+	row := RepoRow{Name: "o/r", Checkout: "r"}
+	if c := repoControls(row, local); c.ID != "o/r" || c.Path != "/repo" || c.Start == "" || !c.Native || !c.Web || c.WebStart != "/repo/term/o/r" || c.Clean != "" {
+		t.Errorf("repo row, local browser: %+v", c)
+	}
+	if c := repoControls(row, remote); c.Native || !c.Web {
+		t.Errorf("repo row, remote browser gets only the browser terminal: %+v", c)
+	}
+	if c := repoControls(row, indexData{}); c.ID != "" {
+		t.Errorf("viewer gets no repo actions: %+v", c)
+	}
+	win := Session{Name: "r-x", Repo: "o/r"}
+	if c := repoWindowControls(win, local); c.ID != "r-x" || !c.Session || !c.Native || !c.Web || !c.Stop || c.Start != "" || c.Clean != "" {
+		t.Errorf("repo window, local browser: %+v", c)
+	}
+	if c := repoWindowControls(win, indexData{}); c.Native || c.Web || c.Stop {
+		t.Errorf("viewer gets no repo window actions: %+v", c)
+	}
+}
+
+func TestRepoEndpointGuards(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Repos = []RepoConfig{{Name: "o/local", Path: t.TempDir()}, {Name: "o/remote"}}
+	cfg.AttachCommand = []string{"false"}
+	board := NewBoard(cfg)
+	board.snap.Repos = []RepoRow{{Name: "o/local", Checkout: "local"}}
+	h := newServer(board, "")
+	do := func(method, path, remote string, header bool, form string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(form))
+		req.Host = "localhost"
+		req.RemoteAddr = remote
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if header {
+			req.Header.Set("X-Taskboard", "1")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	const local = "127.0.0.1:1234"
+	for _, c := range []struct {
+		method, path, remote string
+		header               bool
+		form                 string
+		want                 int
+	}{
+		{"POST", "/repo/start/o/local", local, false, "", http.StatusForbidden},
+		{"POST", "/repo/start/o/local", "192.0.2.1:1234", true, "", http.StatusForbidden},
+		{"POST", "/repo/start/o/remote", local, true, "", http.StatusNotFound},
+		{"POST", "/repo/start/o%2Flocal", local, true, "", http.StatusConflict},
+		{"POST", "/repo/start/o/local", local, true, "name=MM-1", http.StatusBadRequest},
+		{"POST", "/repo/stop/local-x", local, true, "", http.StatusNotFound},
+		{"POST", "/repo/attach/local-x", "192.0.2.1:1234", true, "", http.StatusForbidden},
+		{"POST", "/repo/attach/local-x", local, true, "", http.StatusNotFound},
+		{"GET", "/repo/term/o/local", "192.0.2.1:1234", false, "", http.StatusForbidden},
+		{"GET", "/repo/term/o/remote", local, false, "", http.StatusNotFound},
+		{"GET", "/repo/term/o/local", local, false, "", http.StatusOK},
+		{"GET", "/term/local-x", local, false, "", http.StatusNotFound},
+	} {
+		if got := do(c.method, c.path, c.remote, c.header, c.form).Code; got != c.want {
+			t.Errorf("%s %s from %s (header %v, %q): %d, want %d", c.method, c.path, c.remote, c.header, c.form, got, c.want)
+		}
+	}
+	rec := do("POST", "/repo/start/o/local", local, true, "")
+	var prompt map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &prompt); err != nil || prompt["mode"] != "repo" || prompt["repo"] != "o/local" || prompt["checkout"] != checkoutName(cfg.Repos[0]) || prompt["name"] == "" {
+		t.Errorf("start without a name = %s, %v; want a prompt with a suggested name", rec.Body, err)
+	}
+	board.snap.Repos[0].Windows = []Session{{Name: "local-x", Repo: "o/local", Target: "work:3"}}
+	if !boardIDs(board.snap)["local-x"] {
+		t.Error("an open repo window should be highlightable")
+	}
+	if got := do("GET", "/term/local-x", local, false, "").Code; got != http.StatusOK {
+		t.Errorf("GET /term/local-x for an open repo window: %d, want 200", got)
+	}
+	body := do("GET", "/", local, false, "").Body.String()
+	for _, want := range []string{`id="repo-sessions"`, `data-start="o/local" data-path="/repo"`, `href="/repo/term/o/local"`, `data-id="local-x"`, `data-stop="local-x" data-path="/repo"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("board lacks %q", want)
+		}
 	}
 }
 
@@ -2597,7 +2887,7 @@ func TestDefaultsAreNotSaved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.jql() != defaultJQL || cfg.tmuxSession() != "taskboard" || cfg.agent(false) != "claude" || cfg.Repos[0].plansDir() != "plans" {
+	if cfg.jql() != defaultJQL || cfg.issueQuery() != defaultIssueQuery || cfg.tmuxSession() != "taskboard" || cfg.agent(false) != "claude" || cfg.Repos[0].plansDir() != "plans" {
 		t.Errorf("defaults not applied: jql %q, session %q, agent %q, plans %q", cfg.jql(), cfg.tmuxSession(), cfg.agent(false), cfg.Repos[0].plansDir())
 	}
 	path := filepath.Join(t.TempDir(), "taskboard.json")
@@ -2605,7 +2895,7 @@ func TestDefaultsAreNotSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(path)
-	for _, def := range []string{"claude", `"taskboard"`, `"plans"`, "statusCategory", "done_jql", "repos_dir", "~/src"} {
+	for _, def := range []string{"claude", `"taskboard"`, `"plans"`, "statusCategory", "done_jql", "repos_dir", "~/src", "@me", "github"} {
 		if strings.Contains(string(raw), def) {
 			t.Errorf("saved config contains the default %s; defaults belong in placeholders:\n%s", def, raw)
 		}
@@ -2679,6 +2969,7 @@ func TestHighlightEndpoint(t *testing.T) {
 	board.snap = Snapshot{
 		Tasks:   []Task{{Key: "MM-1", Stage: StageTicket}, {Key: "MM-2", Stage: StageTicket}},
 		Reviews: []PRLink{{Repo: "mattermost/logr", Number: 5, Role: RoleRequested}},
+		Epics:   []EpicGroup{{Task: Task{Key: "MM-10", Epic: true}, Children: []EpicChild{{Task: Task{Key: "MM-40"}}}}},
 		Updated: time.Now(),
 	}
 	h := newServer(board, "")
@@ -2721,14 +3012,18 @@ func TestHighlightEndpoint(t *testing.T) {
 	if want := []string{"MM-2", "mattermost/logr#5"}; !slices.Equal(res.Highlights, want) {
 		t.Errorf("highlights %v, want %v", res.Highlights, want)
 	}
+	if rec := do("POST", "/highlight", local, true, "id=MM-40&on=1"); rec.Code != http.StatusOK {
+		t.Errorf("epic child: %d, want 200", rec.Code)
+	}
 
 	rec = do("GET", "/version", local, false, "")
-	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || len(res.Highlights) != 2 {
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || len(res.Highlights) != 3 {
 		t.Errorf("version highlights: %s", rec.Body.String())
 	}
 	page := do("GET", "/", local, false, "").Body.String()
-	if !strings.Contains(page, `highlighted" data-id="MM-2"`) || !strings.Contains(page, `highlighted" data-id="mattermost/logr#5"`) {
-		t.Error("index should mark highlighted task and review rows")
+	if !strings.Contains(page, `highlighted" data-id="MM-2"`) || !strings.Contains(page, `highlighted" data-id="mattermost/logr#5"`) ||
+		!strings.Contains(page, `highlighted" data-id="MM-40"`) {
+		t.Error("index should mark highlighted task, review and epic child rows")
 	}
 	if strings.Contains(page, `highlighted" data-id="MM-1"`) {
 		t.Error("MM-1 is not highlighted")
@@ -2993,16 +3288,17 @@ func TestParseCreatedKey(t *testing.T) {
 func TestDecodeEpicFields(t *testing.T) {
 	out := []byte(`[{"key":"MM-10","fields":{"summary":"Epic","status":{"name":"Open"},"issuetype":{"name":"Epic","hierarchyLevel":1}}},
 {"key":"MM-11","fields":{"summary":"Story","status":{"name":"Open"},"issuetype":{"name":"Story","hierarchyLevel":0},
- "parent":{"key":"MM-10","fields":{"summary":"Epic","issuetype":{"name":"Epic","hierarchyLevel":1}}},"assignee":{"displayName":"Jack"}}},
-{"key":"MM-12","fields":{"summary":"Subtask","status":{"name":"Open"},"issuetype":{"name":"Sub-task","hierarchyLevel":-1},
+ "parent":{"key":"MM-10","fields":{"summary":"Epic","issuetype":{"name":"Epic","hierarchyLevel":1}}},"assignee":{"displayName":"Jack"},
+ "priority":{"id":"2","name":"High"}}},
+{"key":"MM-12","fields":{"summary":"Subtask","status":{"name":"Open"},"issuetype":{"name":"Sub-task","hierarchyLevel":-1},"priority":{"name":"Unset"},
  "parent":{"key":"MM-11","fields":{"summary":"Story","issuetype":{"name":"Story","hierarchyLevel":0}}},"assignee":null}}]`)
 	issues, err := decodeIssues(out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []JiraIssue{
+	want := []Ticket{
 		{Key: "MM-10", Summary: "Epic", Status: "Open", Epic: true},
-		{Key: "MM-11", Summary: "Story", Status: "Open", Parent: "MM-10", ParentSummary: "Epic", Assignee: "Jack"},
+		{Key: "MM-11", Summary: "Story", Status: "Open", Parent: "MM-10", ParentSummary: "Epic", Assignee: "Jack", Priority: "High"},
 		{Key: "MM-12", Summary: "Subtask", Status: "Open"},
 	}
 	if !slices.Equal(issues, want) {
@@ -3026,8 +3322,8 @@ func TestChangedJQL(t *testing.T) {
 }
 
 func TestMoveChild(t *testing.T) {
-	a := []JiraIssue{{Key: "MM-1"}, {Key: "MM-2"}}
-	children := map[string][]JiraIssue{"MM-10": a, "MM-20": {{Key: "MM-3"}}}
+	a := []Ticket{{Key: "MM-1"}, {Key: "MM-2"}}
+	children := map[string][]Ticket{"MM-10": a, "MM-20": {{Key: "MM-3"}}}
 	keys := func(epic string) []string {
 		var ks []string
 		for _, c := range children[epic] {
@@ -3036,7 +3332,7 @@ func TestMoveChild(t *testing.T) {
 		return ks
 	}
 
-	moveChild(children, "MM-2", JiraIssue{Key: "MM-2", Summary: "Renamed", Parent: "MM-10"}, true)
+	moveChild(children, "MM-2", Ticket{Key: "MM-2", Summary: "Renamed", Parent: "MM-10"}, true)
 	if got := keys("MM-10"); !slices.Equal(got, []string{"MM-2", "MM-1"}) || children["MM-10"][0].Summary != "Renamed" {
 		t.Errorf("changed in place: MM-10 = %v, want MM-2 first with its new summary", children["MM-10"])
 	}
@@ -3044,19 +3340,19 @@ func TestMoveChild(t *testing.T) {
 		t.Errorf("the old list was changed in place: %v", a)
 	}
 
-	moveChild(children, "MM-1", JiraIssue{Key: "MM-1", Parent: "MM-20"}, true)
+	moveChild(children, "MM-1", Ticket{Key: "MM-1", Parent: "MM-20"}, true)
 	if !slices.Equal(keys("MM-10"), []string{"MM-2"}) || !slices.Equal(keys("MM-20"), []string{"MM-1", "MM-3"}) {
 		t.Errorf("moved: %v", children)
 	}
 
-	moveChild(children, "MM-4", JiraIssue{Key: "MM-4", Parent: "MM-10"}, true)
-	moveChild(children, "MM-5", JiraIssue{Key: "MM-5", Parent: "MM-99"}, true)
+	moveChild(children, "MM-4", Ticket{Key: "MM-4", Parent: "MM-10"}, true)
+	moveChild(children, "MM-5", Ticket{Key: "MM-5", Parent: "MM-99"}, true)
 	if !slices.Equal(keys("MM-10"), []string{"MM-4", "MM-2"}) || len(children) != 2 {
 		t.Errorf("new child of a cached epic, then of an epic not cached: %v", children)
 	}
 
-	moveChild(children, "MM-3", JiraIssue{}, false)
-	moveChild(children, "MM-2", JiraIssue{Key: "MM-2"}, true)
+	moveChild(children, "MM-3", Ticket{}, false)
+	moveChild(children, "MM-2", Ticket{Key: "MM-2"}, true)
 	if !slices.Equal(keys("MM-20"), []string{"MM-1"}) || !slices.Equal(keys("MM-10"), []string{"MM-4"}) {
 		t.Errorf("deleted, then moved out of every epic: %v", children)
 	}
@@ -3064,7 +3360,7 @@ func TestMoveChild(t *testing.T) {
 
 func TestBuildTasksEpicFields(t *testing.T) {
 	cfg := testConfig(t)
-	tasks := buildTasks(cfg, sources{issues: map[string]JiraIssue{
+	tasks := buildTasks(cfg, sources{issues: map[string]Ticket{
 		"MM-10": {Key: "MM-10", Summary: "Epic", Epic: true},
 		"MM-11": {Key: "MM-11", Summary: "Story", Parent: "MM-10", ParentSummary: "Epic"},
 	}}, time.Now())
@@ -3084,7 +3380,7 @@ func TestBuildEpics(t *testing.T) {
 	cfg := testConfig(t)
 	now := time.Now()
 	tasks := buildTasks(cfg, sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-10": {Key: "MM-10", Summary: "Epic", Epic: true},
 			"MM-11": {Key: "MM-11", Summary: "Coding", Parent: "MM-10", Updated: now},
 			"MM-12": {Key: "MM-12", Summary: "Failing", Parent: "MM-10", Updated: now},
@@ -3095,11 +3391,11 @@ func TestBuildEpics(t *testing.T) {
 		prs:       []PR{{Key: "MM-12", State: "OPEN", CI: CIFailing}},
 		worktrees: []Worktree{{Key: "MM-11", Path: "/src/mm-MM-11"}},
 	}, now)
-	children := map[string][]JiraIssue{
+	children := map[string][]Ticket{
 		"MM-10": {
 			{Key: "MM-12", Summary: "Failing"},
 			{Key: "MM-30", Summary: "Done theirs", Status: "Closed", Done: true, Assignee: "Jack"},
-			{Key: "MM-31", Summary: "Open theirs", Status: "Open", Assignee: "Jack"},
+			{Key: "MM-31", Summary: "Open theirs", Status: "Open", Assignee: "Jack", Priority: "Highest"},
 		},
 		"MM-20": {{Key: "MM-32", Summary: "Never shown"}},
 	}
@@ -3118,11 +3414,24 @@ func TestBuildEpics(t *testing.T) {
 	if g.Open != 3 || g.Done != 2 {
 		t.Errorf("open %d done %d, want 3 and 2", g.Open, g.Done)
 	}
-	if c := g.Children[0]; !c.OnBoard || c.StageLabel != "CI failing" || c.Tone != "fail" {
+	if c := g.Children[0]; !c.OnBoard || c.StageLabel() != "CI failing" || c.Tone() != "fail" {
 		t.Errorf("on-board child = %+v", c)
 	}
-	if c := g.Children[2]; c.OnBoard || c.Assignee != "Jack" || c.JiraURL != cfg.issueURL("MM-31") {
+	if c := g.Children[2]; c.OnBoard || c.Assignee != "Jack" || c.TicketURL != cfg.issueURL("MM-31") || c.Priority != "Highest" ||
+		c.Stage != StageTicket || !c.CanStart() || c.Parent != "MM-10" {
 		t.Errorf("off-board child = %+v", c)
+	}
+	if c := g.Children[4]; c.Stage != StageDone || c.CanStart() {
+		t.Errorf("done off-board child = %+v, want done and not startable", c)
+	}
+
+	board := NewBoard(cfg)
+	board.snap = Snapshot{Tasks: tasks, Epics: groups}
+	if got, ok := board.Task("MM-31"); !ok || got.Key != "MM-31" || got.Summary != "Open theirs" {
+		t.Errorf("Board.Task(MM-31) = %+v, %v, want the off-board child", got, ok)
+	}
+	if _, ok := board.Task("MM-32"); ok {
+		t.Error("Board.Task found a child of a done epic")
 	}
 }
 
@@ -3133,7 +3442,7 @@ func TestTaskGroup(t *testing.T) {
 	}{
 		{Task{Key: "MM-1", Epic: true, Stage: StageTicket}, groupEpics},
 		{Task{Key: "MM-2", Epic: true, Stage: StageInReview, PR: &PR{}}, groupWaiting},
-		{Task{Key: "MM-3", Epic: true, Stage: StageDone, JiraDone: true}, groupDone},
+		{Task{Key: "MM-3", Epic: true, Stage: StageDone, TicketDone: true}, groupDone},
 		{Task{Key: "MM-4", Stage: StageTicket}, groupNotStarted},
 	}
 	for _, c := range cases {
@@ -3200,19 +3509,47 @@ func TestSectionOrder(t *testing.T) {
 	}
 }
 
+func TestIndexPlansSection(t *testing.T) {
+	board := NewBoard(testConfig(t))
+	board.snap = Snapshot{
+		Tasks: []Task{
+			{Key: "MM-1", Stage: StagePlanning, Plan: &Plan{Key: "MM-1"}},
+			{Key: "MM-2", Stage: StagePlanBacklog, Plan: &Plan{Key: "MM-2", Backlog: true}},
+			{Key: "MM-3", Stage: StageDone},
+		},
+		Updated: time.Now(),
+	}
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Host = "localhost"
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	newServer(board, "").ServeHTTP(rec, req)
+	page := rec.Body.String()
+	needs, plans, done := strings.Index(page, `id="needs-you"`), strings.Index(page, `id="plans"`), strings.Index(page, `id="done"`)
+	if needs < 0 || plans < needs || done < plans {
+		t.Fatalf("sections at %d, %d, %d; want Needs you, Plans, then Done", needs, plans, done)
+	}
+	if mm2 := strings.Index(page, `data-id="MM-2"`); mm2 < plans || mm2 > done {
+		t.Error("a backlog plan should be in Plans")
+	}
+	if !strings.Contains(page, `Plan <span class="meta">backlog</span>`) {
+		t.Error("a backlog plan's link should say so")
+	}
+}
+
 func TestIndexEpics(t *testing.T) {
 	cfg := testConfig(t)
 	board := NewBoard(cfg)
 	tasks := buildTasks(cfg, sources{
-		issues: map[string]JiraIssue{
+		issues: map[string]Ticket{
 			"MM-10": {Key: "MM-10", Summary: "Big epic", Epic: true},
-			"MM-11": {Key: "MM-11", Summary: "My story", Parent: "MM-10", ParentSummary: "Big epic"},
+			"MM-11": {Key: "MM-11", Summary: "My story", Parent: "MM-10", ParentSummary: "Big epic", Priority: "High"},
 			"MM-12": {Key: "MM-12", Summary: "Orphan story", Parent: "MM-99", ParentSummary: "Someone's epic"},
 		},
 	}, time.Now())
 	board.snap = Snapshot{
 		Tasks:   tasks,
-		Epics:   buildEpics(cfg, tasks, map[string][]JiraIssue{"MM-10": {{Key: "MM-40", Summary: "Their story", Status: "Open", Assignee: "Jack"}}}),
+		Epics:   buildEpics(cfg, tasks, map[string][]Ticket{"MM-10": {{Key: "MM-40", Summary: "Their story", Status: "Open", Assignee: "Jack", Priority: "Highest"}}}),
 		Updated: time.Now(),
 	}
 	h := newServer(board, "")
@@ -3233,6 +3570,9 @@ func TestIndexEpics(t *testing.T) {
 		`data-goto="MM-11"`,
 		`Open, Jack`,
 		`href="#epics"`,
+		`<span class="prio prio-high" title="Priority: High">High</span>My story`,
+		`<span class="prio prio-top" title="Priority: Highest">Highest</span>Their story`,
+		`href="/term/MM-40?start=1"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("index is missing %s", want)
@@ -3243,8 +3583,11 @@ func TestIndexEpics(t *testing.T) {
 	if strings.Contains(notStarted, `data-id="MM-10"`) {
 		t.Error("an epic with no work of its own should not be in Not started")
 	}
-	if strings.Count(page, `data-id="MM-11"`) != 1 {
-		t.Error("an on-board child should have one full row")
+	if n := len(regexp.MustCompile(`<li class="task[^"]*" data-id="MM-11"`).FindAllString(page, -1)); n != 1 {
+		t.Errorf("an on-board child has %d full rows, want 1", n)
+	}
+	if n := strings.Count(page, `href="/term/MM-11?start=1"`); n != 2 {
+		t.Errorf("MM-11 has %d start buttons, want one in its row and one in its epic", n)
 	}
 	if viewer := get("192.0.2.1:1234"); !strings.Contains(viewer, `id="epic-MM-10"`) || strings.Contains(viewer, "data-highlight ") {
 		t.Error("a viewer should see the epics read-only")
@@ -3414,5 +3757,1515 @@ func TestWriteNewConfig(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(path); string(b) != "three" {
 		t.Errorf("config = %q, want three", b)
+	}
+}
+
+func issueConfig(t *testing.T) *Config {
+	t.Helper()
+	cfg := testConfig(t)
+	cfg.Repos = append(cfg.Repos, RepoConfig{Name: "wiggin77/taskboard", IssueKey: " tb"})
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestIssueKeyConfig(t *testing.T) {
+	cfg := issueConfig(t)
+	if got := cfg.Repos[1].IssueKey; got != "TB" {
+		t.Errorf("issue_key = %q, want it trimmed and upper-cased", got)
+	}
+	for in, want := range map[string]string{"tb-42-fix": "TB-42", "MM-1-x": "MM-1", "xTB-4": "", "TBX-4": ""} {
+		if got := cfg.findKey(in); got != want {
+			t.Errorf("findKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if repo, n, ok := cfg.issueRepo("TB-42"); !ok || repo != "wiggin77/taskboard" || n != 42 {
+		t.Errorf("issueRepo(TB-42) = %q %d %v", repo, n, ok)
+	}
+	if _, _, ok := cfg.issueRepo("MM-42"); ok {
+		t.Error("a Jira key is not an issue key")
+	}
+	for key, want := range map[string]string{
+		"TB-42": "https://github.com/wiggin77/taskboard/issues/42",
+		"MM-1":  "https://example.atlassian.net/browse/MM-1",
+	} {
+		if got := cfg.issueURL(key); got != want {
+			t.Errorf("issueURL(%s) = %q, want %q", key, got, want)
+		}
+	}
+	if cfg.tracker("TB-1") != trackerIssue || cfg.tracker("MM-1") != trackerJira {
+		t.Error("tracker names the wrong tracker")
+	}
+	if got := cfg.issueKey("Wiggin77/Taskboard", 7); got != "TB-7" {
+		t.Errorf("issueKey = %q, want TB-7 whatever the repo's case", got)
+	}
+	if got := cfg.issueKey("mattermost/mattermost", 7); got != "" {
+		t.Errorf("issueKey for a repo without issue_key = %q", got)
+	}
+
+	base := `"project_keys":["MM"],"jira":{"base_url":"https://x.atlassian.net"},"repos":`
+	for _, bad := range []string{
+		`[{"name":"a/b","issue_key":"T-B"}]`,
+		`[{"name":"a/b","issue_key":"1T"}]`,
+		`[{"name":"a/b","issue_key":"mm"}]`,
+		`[{"name":"a/b","issue_key":"TB"},{"name":"a/c","issue_key":"tb"}]`,
+		`[{"name":"taskboard","issue_key":"TB"}]`,
+	} {
+		if _, err := parseConfig([]byte(`{` + base + bad + `}`)); err == nil || !strings.Contains(err.Error(), "repos[") {
+			t.Errorf("%s: error = %v, want one naming the repo", bad, err)
+		}
+	}
+	for _, bad := range []string{"is:open", "assignee:@me repo:a/c", "-is:pr", "label:x (state:closed)", "Closed:>2026-01-01", "type:issue"} {
+		if _, err := parseConfig([]byte(`{` + base + `[{"name":"a/b"}],"github":{"issue_query":"` + bad + `"}}`)); err == nil || !strings.Contains(err.Error(), "github.issue_query") {
+			t.Errorf("issue_query %q: error = %v, want one naming github.issue_query", bad, err)
+		}
+	}
+	for _, ok := range []string{"involves:@me", "label:is:great", "author:@me sort:updated"} {
+		if _, err := parseConfig([]byte(`{` + base + `[{"name":"a/b"}],"github":{"issue_query":"` + ok + `"}}`)); err != nil {
+			t.Errorf("issue_query %q: %v", ok, err)
+		}
+	}
+}
+
+func TestIssueSearches(t *testing.T) {
+	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	if n := len(prSearches(testConfig(t), now)); n != searchReviewed+1 {
+		t.Errorf("%d searches without issue_key, want no issue searches", n)
+	}
+	searches := prSearches(issueConfig(t), now)
+	if len(searches) != searchIssuesClosed+1 {
+		t.Fatalf("%d searches, want the two issue searches added", len(searches))
+	}
+	if got := searches[searchIssuesOpen]; got.query != "is:issue is:open assignee:@me repo:wiggin77/taskboard" || got.kind != issueKind {
+		t.Errorf("open issue search = %+v", got)
+	}
+	if got := searches[searchIssuesClosed].query; got != "is:issue is:closed assignee:@me repo:wiggin77/taskboard closed:>=2026-11-11" {
+		t.Errorf("closed issue search = %q", got)
+	}
+	cfg := issueConfig(t)
+	cfg.GitHub.IssueQuery = "  involves:@me label:mine "
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got := prSearches(cfg, now)[searchIssuesOpen].query; got != "is:issue is:open involves:@me label:mine repo:wiggin77/taskboard" {
+		t.Errorf("open issue search with github.issue_query = %q", got)
+	}
+	query, _ := searchQuery(searches, []pageRequest{{search: searchIssuesOpen, first: 100}})
+	if !strings.Contains(query, "fragment issue on Issue {") || strings.Contains(query, "on PullRequest") {
+		t.Errorf("query should carry only the issue fragment:\n%s", query)
+	}
+}
+
+func TestGitHubResultIssues(t *testing.T) {
+	cfg := issueConfig(t)
+	node := func(repo string, number int, state, reason string, updated int64) ghPRNode {
+		var n ghPRNode
+		n.Number, n.Title, n.State, n.StateReason, n.UpdatedAt = number, fmt.Sprintf("Issue %d", number), state, reason, time.Unix(updated, 0)
+		n.Repository.NameWithOwner = repo
+		return n
+	}
+	found := make([][]ghPRNode, searchIssuesClosed+1)
+	found[searchIssuesOpen] = []ghPRNode{
+		node("wiggin77/taskboard", 1, "OPEN", "", 100),
+		node("wiggin77/taskboard", 2, "OPEN", "", 100),
+		node("other/repo", 3, "OPEN", "", 100),
+	}
+	found[searchIssuesClosed] = []ghPRNode{
+		node("wiggin77/taskboard", 2, "CLOSED", "COMPLETED", 200),
+		node("wiggin77/taskboard", 4, "CLOSED", "NOT_PLANNED", 100),
+	}
+	res := githubResult(cfg, "me", found)
+	if got := slices.Sorted(maps.Keys(res.tickets)); !slices.Equal(got, []string{"TB-1", "TB-2", "TB-4"}) {
+		t.Errorf("tickets %v, want only issues in repos with issue_key", got)
+	}
+	if is := res.tickets["TB-1"]; is.Done || is.Status != "Open" || is.Summary != "Issue 1" {
+		t.Errorf("TB-1 = %+v", is)
+	}
+	if is := res.tickets["TB-2"]; !is.Done || is.Status != "Closed" {
+		t.Errorf("TB-2 = %+v, want the newer closed copy", is)
+	}
+	if is := res.tickets["TB-4"]; is.Status != "Closed, not planned" {
+		t.Errorf("TB-4 status %q", is.Status)
+	}
+	if got := slices.Sorted(maps.Keys(res.resolved)); !slices.Equal(got, []string{"TB-2", "TB-4"}) {
+		t.Errorf("resolved %v, want the closed issues", got)
+	}
+	if res := githubResult(cfg, "me", found[:searchReviewed+1]); len(res.tickets) != 0 {
+		t.Errorf("tickets %v without issue searches", res.tickets)
+	}
+}
+
+func TestPRKeyFromClosingIssue(t *testing.T) {
+	cfg := issueConfig(t)
+	var n ghPRNode
+	if err := json.Unmarshal([]byte(`{"headRefName": "fix-login", "title": "Fix login",
+		"closingIssuesReferences": {"nodes": [{"number": 8, "repository": {"nameWithOwner": "other/repo"}}, {"number": 9, "repository": {"nameWithOwner": "wiggin77/taskboard"}}]}}`), &n); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.key(cfg); got != "TB-9" {
+		t.Errorf("key = %q, want TB-9 from the first closed issue in a repo with issue_key", got)
+	}
+	n.Title = "MM-5 Fix login"
+	if got := n.key(cfg); got != "MM-5" {
+		t.Errorf("key = %q, want the title's key before a closed issue", got)
+	}
+	var l PRLink
+	n.Title = "Fix login"
+	l.setKey(cfg, n)
+	if l.Key != "TB-9" || l.Tracker != trackerIssue || l.TicketURL != "https://github.com/wiggin77/taskboard/issues/9" {
+		t.Errorf("link = %+v", l)
+	}
+}
+
+func TestIssueTasks(t *testing.T) {
+	cfg := issueConfig(t)
+	now := time.Now()
+	s := sources{
+		issues:   map[string]Ticket{"MM-1": {Key: "MM-1", Summary: "Jira", Status: "Open"}},
+		resolved: map[string]bool{},
+		prs: []PR{
+			{Key: "TB-1", Number: 10, State: "MERGED", UpdatedAt: now, MergedAt: now},
+			{Key: "TB-2", Number: 11, State: "OPEN", UpdatedAt: now},
+		},
+		worktrees: []Worktree{{Key: "TB-2", Repo: "wiggin77/taskboard", Path: "/w/taskboard-TB-2"}},
+		plans:     []Plan{{Key: "TB-2", ModTime: now}, {Key: "TB-3", ModTime: now}},
+		sessions:  []Session{{Key: "TB-3", Target: "taskboard:1"}},
+	}
+	listed := map[string]Ticket{
+		"TB-1": {Key: "TB-1", Summary: "Open issue", Status: "Open", Updated: now},
+		"TB-2": {Key: "TB-2", Summary: "Issue in review", Status: "Open", Updated: now},
+	}
+	viewed := map[string]Ticket{"TB-3": {Key: "TB-3", Summary: "Closed issue", Status: "Closed", Done: true, Updated: now}}
+	s.issues = union(s.issues, viewed, listed)
+	tasks := buildTasks(cfg, s, now)
+	byKey := map[string]Task{}
+	for _, task := range tasks {
+		byKey[task.Key] = task
+	}
+	if task := byKey["TB-1"]; task.Stage != StageMergedTicketOpen || task.StageLabel() != "Merged, close issue" || task.Tracker != trackerIssue {
+		t.Errorf("TB-1 = %s (%s), want merged with the issue still open", task.StageLabel(), task.Tracker)
+	}
+	if task := byKey["TB-2"]; task.Stage != StageInReview || task.Worktree == nil || task.Plan == nil || task.TicketURL != "https://github.com/wiggin77/taskboard/issues/2" {
+		t.Errorf("TB-2 = %+v, want its PR, worktree and plan joined", task)
+	}
+	if task := byKey["TB-3"]; task.Stage != StageCleanup || task.Plan == nil {
+		t.Errorf("TB-3 = %s, want a closed issue with a window to clean up", task.StageLabel())
+	}
+	if task := byKey["MM-1"]; task.Tracker != trackerJira || task.StageLabel() != "Not started" {
+		t.Errorf("MM-1 = %+v", task)
+	}
+	jira := Task{Tracker: trackerJira, Stage: StageMergedTicketOpen}
+	if got := jira.StageLabel(); got != "Merged, update Jira" {
+		t.Errorf("Jira label %q", got)
+	}
+}
+
+func TestViewGitHubIssues(t *testing.T) {
+	cfg := issueConfig(t)
+	var gotQuery string
+	post := func(_ context.Context, query string, vars map[string]string) ([]byte, error) {
+		gotQuery = query
+		return []byte(`{"data": {"i0": {"issue": {"number": 5, "title": "Old work", "state": "CLOSED", "stateReason": "COMPLETED",
+			"repository": {"nameWithOwner": "wiggin77/taskboard"}}}, "i1": {"issue": null}}, "errors": [{"type": "NOT_FOUND", "message": "Could not resolve to an Issue"}]}`), fmt.Errorf("gh: exit status 1")
+	}
+	v, err := viewGitHub(context.Background(), post, cfg, nil, []string{"TB-5", "TB-6", "TB-7"})
+	if err != nil {
+		t.Errorf("err = %v, want none for an issue GitHub can't find, since it shows as not found", err)
+	}
+	if !strings.Contains(gotQuery, "issue(number: 6) { ...issue }") || !strings.Contains(gotQuery, "fragment issue on Issue") || strings.Contains(gotQuery, "linkPR") {
+		t.Errorf("query:\n%s", gotQuery)
+	}
+	if is := v.tickets["TB-5"]; len(v.tickets) != 1 || !is.Done || is.Key != "TB-5" || is.Summary != "Old work" {
+		t.Errorf("tickets = %+v", v.tickets)
+	}
+	if len(v.missing) != 1 || !v.missing["TB-6"] {
+		t.Errorf("missing = %v, want the issue GitHub couldn't resolve, not the unanswered TB-7", v.missing)
+	}
+}
+
+func TestIsNotFound(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{errors.New("acli: exit status 1: Issue does not exist or you do not have permission to see it."), true},
+		{errors.New("acli: exit status 1: 404 Not Found"), true},
+		{errors.New("acli: exit status 1: request failed with status 404"), true},
+		{errors.New("acli: exit status 1: work item not found"), true},
+		{errors.New("acli: exit status 1: timed out fetching MM-4040"), false},
+		{errors.New("acli: exit status 1: permission denied for MM-404"), false},
+		{errors.New("acli: exit status 1: X404-1 is locked"), false},
+		{errors.New("acli: exit status 1: 500 Internal Server Error"), false},
+		{fmt.Errorf("acli: %w", &exec.Error{Name: "acli", Err: exec.ErrNotFound}), false},
+	} {
+		if got := isNotFound(c.err); got != c.want {
+			t.Errorf("isNotFound(%q) = %v, want %v", c.err, got, c.want)
+		}
+	}
+
+	fakeCommands(t, func(c cmdCall) ([]byte, error) {
+		switch c.Args[3] {
+		case "MM-1":
+			return nil, errors.New("acli: exit status 1: Issue does not exist or you do not have permission to see it.")
+		case "MM-4040":
+			return nil, errors.New("acli: exit status 1: timed out fetching MM-4040")
+		}
+		return []byte(`{"key":"MM-2","fields":{"summary":"Two","status":{"name":"Open"}}}`), nil
+	})
+	if _, ok, err := jiraGet(t.Context(), "MM-1"); ok || err != nil {
+		t.Errorf("missing issue: ok %v, err %v; want not found and no error", ok, err)
+	}
+	if _, ok, err := jiraGet(t.Context(), "MM-4040"); ok || err == nil {
+		t.Errorf("timeout quoting a key with 404 in it: ok %v, err %v; want an error, not a missing issue", ok, err)
+	}
+	if is, ok, err := jiraGet(t.Context(), "MM-2"); !ok || err != nil || is.Summary != "Two" {
+		t.Errorf("found issue: %+v, %v, %v", is, ok, err)
+	}
+}
+
+type fakeIssue struct {
+	Key, Summary, Parent, Assignee string
+	Done, Epic                     bool
+	Updated                        time.Time
+}
+
+// fakeJira answers acli like Jira would, gh with empty searches and tmux with windows named in windows.
+// fail names a search ("listed", "resolved", "changes", "children", "keys") or an issue key whose view fails.
+type fakeJira struct {
+	cfg      *Config
+	issues   map[string]fakeIssue
+	listed   []string
+	resolved []string
+	changed  []string
+	fail     map[string]bool
+	windows  []string
+}
+
+func (j *fakeJira) issueJSON(is fakeIssue, view bool) map[string]any {
+	status := map[string]any{"name": "Open", "statusCategory": map[string]any{"key": "new"}}
+	if is.Done {
+		status = map[string]any{"name": "Done", "statusCategory": map[string]any{"key": "done"}}
+	}
+	level := 0
+	if is.Epic {
+		level = jiraEpicLevel
+	}
+	f := map[string]any{"summary": is.Summary, "status": status, "issuetype": map[string]any{"name": "Story", "hierarchyLevel": level}}
+	if is.Assignee != "" {
+		f["assignee"] = map[string]any{"displayName": is.Assignee}
+	}
+	// acli search can't return updated or parent, so only a view has them.
+	if view {
+		f["updated"] = is.Updated.Format(jiraTimeLayout)
+		if is.Parent != "" {
+			f["parent"] = map[string]any{"key": is.Parent, "fields": map[string]any{
+				"summary": j.issues[is.Parent].Summary, "issuetype": map[string]any{"name": "Epic", "hierarchyLevel": jiraEpicLevel}}}
+		}
+	}
+	return map[string]any{"key": is.Key, "fields": f}
+}
+
+func (j *fakeJira) handle(c cmdCall) ([]byte, error) {
+	switch {
+	case c.Name == "gh":
+		var b strings.Builder
+		b.WriteString(`{"data": {"viewer": {"login": "me"}, "rateLimit": {"limit": 5000, "remaining": 5000, "resetAt": "2030-01-01T00:00:00Z"}`)
+		for i := range 30 {
+			fmt.Fprintf(&b, `, "s%d": {"pageInfo": {"hasNextPage": false}, "nodes": []}`, i)
+		}
+		b.WriteString("}}")
+		return []byte(b.String()), nil
+	case c.Name == "tmux" && c.Args[0] == "list-windows":
+		var b strings.Builder
+		for i, w := range j.windows {
+			fmt.Fprintf(&b, "work:%d\t%s\t@%d\t\t\n", i, w, i)
+		}
+		return []byte(b.String()), nil
+	case c.Name == "tmux":
+		return nil, errors.New("tmux: exit status 1: no server running")
+	case c.Name == "acli" && c.Args[2] == "view":
+		key := c.Args[3]
+		if j.fail[key] {
+			return nil, fmt.Errorf("acli: exit status 1: timed out fetching %s", key)
+		}
+		is, ok := j.issues[key]
+		if !ok {
+			return nil, errors.New("acli: exit status 1: Issue does not exist or you do not have permission to see it.")
+		}
+		return json.Marshal(j.issueJSON(is, true))
+	case c.Name == "acli" && c.Args[2] == "search":
+		jql := c.Args[slices.Index(c.Args, "--jql")+1]
+		var kind string
+		var keys []string
+		switch {
+		case jql == j.cfg.jql():
+			kind, keys = "listed", j.listed
+		case jql == j.cfg.doneJQL():
+			kind, keys = "resolved", j.resolved
+		case strings.HasPrefix(jql, "parent = "):
+			kind = "children"
+			epic := strings.Fields(jql)[2]
+			for _, k := range slices.Sorted(maps.Keys(j.issues)) {
+				if j.issues[k].Parent == epic {
+					keys = append(keys, k)
+				}
+			}
+		case strings.Contains(jql, "updated >= -"):
+			kind, keys = "changes", j.changed
+		case strings.HasPrefix(jql, "key in ("):
+			kind = "keys"
+			keys = strings.Split(strings.TrimSuffix(strings.TrimPrefix(jql, "key in ("), ")"), ",")
+		default:
+			return nil, fmt.Errorf("unexpected JQL %q", jql)
+		}
+		if j.fail[kind] {
+			return nil, fmt.Errorf("acli: exit status 1: %s search failed", kind)
+		}
+		out := []map[string]any{}
+		for _, k := range keys {
+			if is, ok := j.issues[k]; ok {
+				out = append(out, j.issueJSON(is, false))
+			}
+		}
+		return json.Marshal(out)
+	}
+	return nil, fmt.Errorf("unexpected command %s", c)
+}
+
+func snapTask(t *testing.T, b *Board, key string) Task {
+	t.Helper()
+	for _, task := range b.Snapshot().Tasks {
+		if task.Key == key {
+			return task
+		}
+	}
+	t.Fatalf("%s is not on the board", key)
+	return Task{}
+}
+
+func epicKeys(b *Board, epic string) []string {
+	var keys []string
+	for _, g := range b.Snapshot().Epics {
+		if g.Task.Key == epic {
+			for _, c := range g.Children {
+				keys = append(keys, c.Key)
+			}
+		}
+	}
+	return keys
+}
+
+func hasErrorPrefix(errs []string, prefix string) bool {
+	return slices.ContainsFunc(errs, func(e string) bool { return strings.HasPrefix(e, prefix) })
+}
+
+func TestRefreshJira(t *testing.T) {
+	cfg := testConfig(t)
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	j := &fakeJira{cfg: cfg, fail: map[string]bool{}, issues: map[string]fakeIssue{
+		"MM-1":  {Key: "MM-1", Summary: "Story one", Parent: "MM-10", Updated: t0},
+		"MM-10": {Key: "MM-10", Summary: "Big epic", Epic: true, Updated: t0},
+		"MM-11": {Key: "MM-11", Summary: "Their story", Parent: "MM-10", Assignee: "Jack", Updated: t0},
+		"MM-2":  {Key: "MM-2", Summary: "Shipped", Done: true, Updated: t0},
+	}, listed: []string{"MM-1", "MM-10"}, resolved: []string{"MM-2"}}
+	f := fakeCommands(t, j.handle)
+	b := NewBoard(cfg)
+	refresh := func() Snapshot {
+		t.Helper()
+		f.reset()
+		b.refresh(t.Context())
+		return b.Snapshot()
+	}
+	views := func() []string { return f.ranMatching("acli jira workitem view") }
+	searched := func(jqlPrefix string) int {
+		return len(f.ranMatching("acli jira workitem search --jql " + jqlPrefix))
+	}
+
+	snap := refresh()
+	if len(snap.Errors) > 0 {
+		t.Fatalf("first refresh errors: %q", snap.Errors)
+	}
+	if got := views(); len(got) != 3 {
+		t.Errorf("first refresh viewed %q, want each listed issue once for its updated date and parent", got)
+	}
+	if task := snapTask(t, b, "MM-1"); !task.Updated.Equal(t0) || task.Parent != "MM-10" {
+		t.Errorf("MM-1 updated %v, parent %q; want both from its view", task.Updated, task.Parent)
+	}
+	if task := snapTask(t, b, "MM-2"); !task.TicketDone {
+		t.Errorf("resolved MM-2 = %+v, want done", task)
+	}
+	if got := epicKeys(b, "MM-10"); !slices.Equal(got, []string{"MM-1", "MM-11"}) {
+		t.Errorf("MM-10 children %q, want MM-1 and MM-11", got)
+	}
+
+	snap = refresh()
+	if got := views(); len(got) != 0 || len(snap.Errors) > 0 {
+		t.Errorf("unchanged refresh viewed %q, errors %q; want no views", got, snap.Errors)
+	}
+	if searched("(key in (") != 1 || searched("parent = ") != 0 {
+		t.Errorf("unchanged refresh ran %q; want one search for changes and no epic search", f.ranMatching("acli"))
+	}
+	if task := snapTask(t, b, "MM-1"); !task.Updated.Equal(t0) || task.Parent != "MM-10" {
+		t.Errorf("MM-1 updated %v, parent %q; want the cached details", task.Updated, task.Parent)
+	}
+
+	moved := j.issues["MM-11"]
+	moved.Parent, moved.Updated = "", t0.Add(time.Hour)
+	j.issues["MM-11"], j.changed = moved, []string{"MM-11"}
+	refresh()
+	if got := views(); !slices.Equal(got, []string{"acli jira workitem view MM-11 --fields summary,status,updated,issuetype,parent,assignee,priority --json"}) {
+		t.Errorf("after MM-11 changed, viewed %q", got)
+	}
+	if got := epicKeys(b, "MM-10"); !slices.Equal(got, []string{"MM-1"}) {
+		t.Errorf("MM-10 children %q after MM-11 left the epic, want only MM-1", got)
+	}
+
+	j.changed, j.fail["listed"] = nil, true
+	snap = refresh()
+	if !hasErrorPrefix(snap.Errors, "Jira search: ") || !slices.ContainsFunc(snap.AsOf, func(s string) bool { return strings.HasPrefix(s, "Jira as of ") }) {
+		t.Errorf("failed search: errors %q, as of %q", snap.Errors, snap.AsOf)
+	}
+	if task := snapTask(t, b, "MM-1"); task.Summary != "Story one" || task.Parent != "MM-10" {
+		t.Errorf("failed search: MM-1 = %+v, want the last issues kept", task)
+	}
+	if got := epicKeys(b, "MM-10"); !slices.Equal(got, []string{"MM-1"}) || len(views()) != 0 {
+		t.Errorf("failed search: MM-10 children %q, views %q; want the last children and no views", got, views())
+	}
+
+	j.fail["listed"], j.fail["MM-1"], j.changed = false, true, []string{"MM-1"}
+	before := b.updatedCheck
+	snap = refresh()
+	if !hasErrorPrefix(snap.Errors, "Jira MM-1: ") || !b.retryViews["MM-1"] {
+		t.Errorf("failed view: errors %q, retry %v", snap.Errors, b.retryViews)
+	}
+	if !b.updatedCheck.After(before) {
+		t.Error("a failed view held back the time of the last check")
+	}
+	if task := snapTask(t, b, "MM-1"); task.Parent != "MM-10" {
+		t.Errorf("failed view: MM-1 = %+v, want its cached details", task)
+	}
+
+	j.fail["MM-1"], j.changed = false, nil
+	refresh()
+	if got := views(); len(got) != 1 || !strings.HasPrefix(got[0], "acli jira workitem view MM-1 ") || len(b.retryViews) != 0 {
+		t.Errorf("retry: viewed %q, retry %v; want MM-1 viewed again and nothing left to retry", got, b.retryViews)
+	}
+
+	j.fail["changes"] = true
+	before = b.updatedCheck
+	snap = refresh()
+	if !hasErrorPrefix(snap.Errors, "Jira changes: ") || !b.updatedCheck.Equal(before) {
+		t.Errorf("failed change search: errors %q, last check moved %v", snap.Errors, !b.updatedCheck.Equal(before))
+	}
+	j.fail["changes"] = false
+
+	j.issues["MM-20"] = fakeIssue{Key: "MM-20", Summary: "Second epic", Epic: true, Updated: t0}
+	j.issues["MM-21"] = fakeIssue{Key: "MM-21", Summary: "Child", Parent: "MM-20", Updated: t0}
+	j.listed = append(j.listed, "MM-20")
+	j.fail["children"] = true
+	snap = refresh()
+	if !hasErrorPrefix(snap.Errors, "Jira children of MM-20: ") || !b.retryEpics["MM-20"] {
+		t.Errorf("failed epic search: errors %q, retry %v", snap.Errors, b.retryEpics)
+	}
+	j.fail["children"] = false
+	refresh()
+	if searched("parent = MM-20 ") != 1 || len(b.retryEpics) != 0 || !slices.Equal(epicKeys(b, "MM-20"), []string{"MM-21"}) {
+		t.Errorf("epic retry: ran %q, retry %v, children %q", f.ranMatching("acli jira workitem search"), b.retryEpics, epicKeys(b, "MM-20"))
+	}
+
+	epic := j.issues["MM-10"]
+	epic.Done = true
+	j.issues["MM-10"] = epic
+	j.listed, j.resolved = []string{"MM-1", "MM-20"}, []string{"MM-2", "MM-10"}
+	refresh()
+	if _, cached := b.children["MM-10"]; cached || epicKeys(b, "MM-10") != nil {
+		t.Errorf("closed epic MM-10 still has children: cache %v, board %q", b.children["MM-10"], epicKeys(b, "MM-10"))
+	}
+
+	b.fullCheck = time.Now().Add(-2 * fullCheckEvery)
+	refresh()
+	if searched("parent = MM-20 ") != 1 || time.Since(b.fullCheck) > time.Minute {
+		t.Errorf("full check ran %q; want the open epic's children searched again", f.ranMatching("acli jira workitem search"))
+	}
+}
+
+func TestRefreshUnknownKeys(t *testing.T) {
+	cfg := testConfig(t)
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	j := &fakeJira{cfg: cfg, fail: map[string]bool{"MM-4040": true}, issues: map[string]fakeIssue{
+		"MM-50":   {Key: "MM-50", Summary: "Someone else's", Updated: t0},
+		"MM-51":   {Key: "MM-51", Summary: "Finished", Done: true, Updated: t0},
+		"MM-4040": {Key: "MM-4040", Summary: "Flaky", Updated: t0},
+	}, windows: []string{"MM-50", "MM-51", "MM-52", "MM-4040"}}
+	f := fakeCommands(t, j.handle)
+	b := NewBoard(cfg)
+	refresh := func() Snapshot {
+		t.Helper()
+		f.reset()
+		b.refresh(t.Context())
+		return b.Snapshot()
+	}
+	viewed := func() []string {
+		var keys []string
+		for _, c := range f.ranMatching("acli jira workitem view") {
+			keys = append(keys, strings.Fields(c)[4])
+		}
+		slices.Sort(keys)
+		return keys
+	}
+
+	snap := refresh()
+	if got := viewed(); !slices.Equal(got, []string{"MM-4040", "MM-50", "MM-51", "MM-52"}) {
+		t.Errorf("viewed %q, want every key the JQL didn't return", got)
+	}
+	if task := snapTask(t, b, "MM-52"); !task.TicketMissing || !b.missingIssues["MM-52"] {
+		t.Errorf("deleted MM-52 = %+v, want missing and cached", task)
+	}
+	if task := snapTask(t, b, "MM-51"); !task.TicketDone || b.doneIssues["MM-51"].Key == "" {
+		t.Errorf("done MM-51 = %+v, want done and cached", task)
+	}
+	if task := snapTask(t, b, "MM-50"); task.Summary != "Someone else's" || b.unlistedOpen["MM-50"].Key == "" {
+		t.Errorf("open MM-50 = %+v, want its summary and kept as unlisted", task)
+	}
+	if task := snapTask(t, b, "MM-4040"); task.TicketMissing || b.missingIssues["MM-4040"] || !hasErrorPrefix(snap.Errors, "Jira MM-4040: ") {
+		t.Errorf("MM-4040 timed out: %+v, cached missing %v, errors %q; want an error, not a missing ticket", task, b.missingIssues["MM-4040"], snap.Errors)
+	}
+
+	j.fail["MM-4040"] = false
+	refresh()
+	if got := viewed(); !slices.Equal(got, []string{"MM-4040"}) {
+		t.Errorf("second refresh viewed %q, want only the key whose view failed", got)
+	}
+	if changes := f.ranMatching("acli jira workitem search --jql (key in (MM-50)"); len(changes) != 1 {
+		t.Errorf("searches %q, want MM-50 watched for changes", f.ranMatching("acli jira workitem search"))
+	}
+
+	delete(j.issues, "MM-50")
+	b.fullCheck = time.Now().Add(-2 * fullCheckEvery)
+	refresh()
+	if got := f.ranMatching("acli jira workitem search --jql key in ("); len(got) != 1 || !strings.Contains(got[0], "MM-50") || !strings.Contains(got[0], "MM-4040") {
+		t.Errorf("full check searches %q, want the unlisted open keys searched", f.ranMatching("acli jira workitem search"))
+	}
+	if task := snapTask(t, b, "MM-50"); !task.TicketMissing || !b.missingIssues["MM-50"] {
+		t.Errorf("MM-50 deleted since: %+v, want missing", task)
+	}
+}
+
+func TestComposeRescansAfterAction(t *testing.T) {
+	cfg := testConfig(t)
+	fakeCommands(t, (&fakeJira{cfg: cfg, windows: []string{"MM-1"}}).handle)
+	b := NewBoard(cfg)
+	r := &fetched{cfg: cfg, issues: map[string]Ticket{"MM-1": {Key: "MM-1", Summary: "One"}}}
+	gen := b.localGen.Load()
+	b.compose(t.Context(), r, &localState{}, gen)
+	if task := snapTask(t, b, "MM-1"); task.Session != nil {
+		t.Fatalf("compose with fresh local state: %+v, want the state it was given", task)
+	}
+	b.localGen.Add(1)
+	b.compose(t.Context(), r, &localState{}, gen)
+	if task := snapTask(t, b, "MM-1"); task.Session == nil || task.Session.Target != "work:0" {
+		t.Errorf("compose after an action: %+v, want local state read again", task)
+	}
+
+	b.snap = Snapshot{}
+	b.LocalChanged(t.Context())
+	if task := snapTask(t, b, "MM-1"); task.Session == nil || len(b.wake) != 1 {
+		t.Errorf("LocalChanged: %+v, wake %d; want the stored data republished and a refresh requested", task, len(b.wake))
+	}
+}
+
+func TestActionRoutesNeedHeaderAndAccess(t *testing.T) {
+	routes := map[string]struct {
+		path   string
+		native bool
+	}{
+		"/approve/{key}":         {"/approve/MM-1", false},
+		"/backlog/{key}":         {"/backlog/MM-1", false},
+		"/attach/{key}":          {"/attach/MM-1", true},
+		"/start/{key}":           {"/start/MM-1", false},
+		"/stop/{key}":            {"/stop/MM-1", false},
+		"/cleanup/{key}":         {"/cleanup/MM-1", false},
+		"/review/attach/{name}":  {"/review/attach/mattermost-pr1", true},
+		"/review/start/{name}":   {"/review/start/mattermost-pr1", false},
+		"/review/stop/{name}":    {"/review/stop/mattermost-pr1", false},
+		"/review/cleanup/{name}": {"/review/cleanup/mattermost-pr1", false},
+		"/repo/attach/{name}":    {"/repo/attach/local-x", true},
+		"/repo/start/{repo...}":  {"/repo/start/o/local", false},
+		"/repo/stop/{name}":      {"/repo/stop/local-x", false},
+		"/refresh":               {"/refresh", false},
+		"/highlight":             {"/highlight", false},
+		"/settings":              {"/settings", false},
+		"/repos/add":             {"/repos/add", false},
+		"/repos/clone":           {"/repos/clone", false},
+		"/certs":                 {"/certs", false},
+		"/certs/revoke":          {"/certs/revoke", false},
+		"/devices":               {"/devices", false},
+		"/devices/{code}/cancel": {"/devices/ABCD1234/cancel", false},
+		"/jira/create":           {"/jira/create", false},
+	}
+	src, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registered []string
+	for _, m := range regexp.MustCompile(`HandleFunc\("POST (/[^"]*)"`).FindAllSubmatch(src, -1) {
+		registered = append(registered, string(m[1]))
+	}
+	if want := slices.Sorted(maps.Keys(routes)); !slices.Equal(slices.Sorted(slices.Values(registered)), want) {
+		t.Fatalf("POST routes in server.go %q, want %q; add new routes to this test", slices.Sorted(slices.Values(registered)), want)
+	}
+
+	cfg := testConfig(t)
+	cfg.Repos = []RepoConfig{{Name: "o/local", Path: t.TempDir()}}
+	cfg.AttachCommand = []string{"term"}
+	board := NewBoard(cfg)
+	board.snap = Snapshot{
+		Tasks:   []Task{{Key: "MM-1", Stage: StageCleanup, Session: &Session{Key: "MM-1", Name: "MM-1", Target: "work:1"}, Plan: &Plan{Key: "MM-1"}}},
+		Reviews: []PRLink{{Repo: "o/local", Number: 1, ReviewName: "mattermost-pr1", Review: &Review{Session: &Session{Target: "work:2"}}}},
+		Repos:   []RepoRow{{Name: "o/local", Windows: []Session{{Name: "local-x", Repo: "o/local", Target: "work:3"}}}},
+	}
+	h := newServer(board, filepath.Join(t.TempDir(), "taskboard.json"))
+	cert := &x509.Certificate{SerialNumber: big.NewInt(7)}
+	post := func(path string, who access, header bool) int {
+		req := httptest.NewRequest("POST", path, strings.NewReader("{}"))
+		req.Host = "localhost"
+		req.RemoteAddr = "192.0.2.1:1234"
+		switch who {
+		case local:
+			req.RemoteAddr = "127.0.0.1:1234"
+		case remote:
+			req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}, PeerCertificates: []*x509.Certificate{cert}}
+		}
+		if header {
+			req.Header.Set("X-Taskboard", "1")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for pattern, r := range routes {
+		if code := post(r.path, local, false); code != http.StatusForbidden {
+			t.Errorf("POST %s without X-Taskboard: %d, want 403", pattern, code)
+		}
+		if pattern == "/refresh" {
+			continue
+		}
+		if code := post(r.path, viewer, true); code != http.StatusForbidden {
+			t.Errorf("POST %s from a viewer: %d, want 403", pattern, code)
+		}
+		if code := post(r.path, remote, true); r.native && code != http.StatusForbidden {
+			t.Errorf("POST %s from a remote device: %d, want 403 since it runs a command on this machine", pattern, code)
+		}
+	}
+	if code := post("/highlight", remote, true); code == http.StatusForbidden {
+		t.Error("a remote device was refused an action it may take")
+	}
+}
+
+func TestNativeAttach(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.AttachCommand = []string{"kitty", "tmux", "attach", "-t", "{target}"}
+	board := NewBoard(cfg)
+	board.snap.Tasks = []Task{{Key: "MM-1", Session: &Session{Key: "MM-1", Name: "MM-1", Target: "work:3"}}, {Key: "MM-2"}}
+	h := newServer(board, "")
+	failHook := false
+	f := fakeCommands(t, func(c cmdCall) ([]byte, error) {
+		if failHook && c.Args[0] == "set-hook" {
+			return nil, errors.New("tmux: exit status 1")
+		}
+		return nil, nil
+	})
+	var started *exec.Cmd
+	startErr := error(nil)
+	prev := startCommand
+	startCommand = func(cmd *exec.Cmd) error {
+		started = cmd
+		return startErr
+	}
+	t.Cleanup(func() { startCommand = prev })
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,1,0")
+	post := func(path string) int {
+		req := httptest.NewRequest("POST", path, nil)
+		req.Host = "localhost"
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("X-Taskboard", "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := post("/attach/MM-2"); code != http.StatusNotFound || started != nil {
+		t.Errorf("attach without a session: %d, want 404 and nothing started", code)
+	}
+	if code := post("/attach/MM-1"); code != http.StatusNoContent || started == nil {
+		t.Fatalf("attach: %d, started %v", code, started)
+	}
+	ran := f.ran()
+	linked := strings.Fields(ran[0])[6]
+	if !strings.HasPrefix(ran[0], "tmux new-session -d -t =work -s tb-") || ran[len(ran)-1] != "tmux select-window -t "+linked+":3" {
+		t.Errorf("tmux calls %q, want a linked session on work showing window 3", ran)
+	}
+	if !slices.Equal(started.Args, []string{"kitty", "tmux", "attach", "-t", linked}) {
+		t.Errorf("attach command %q, want {target} replaced by the linked session %s", started.Args, linked)
+	}
+	if slices.ContainsFunc(started.Env, func(kv string) bool { return strings.HasPrefix(kv, "TMUX=") }) {
+		t.Error("the attach command inherited TMUX, so tmux would refuse to nest")
+	}
+
+	f.reset()
+	startErr = errors.New("kitty: not found")
+	if code := post("/attach/MM-1"); code != http.StatusInternalServerError || len(f.ranMatching("tmux kill-session -t =tb-")) != 1 {
+		t.Errorf("failed attach command: %d, ran %q; want 500 and the linked session closed", code, f.ran())
+	}
+	f.reset()
+	startErr, failHook = nil, true
+	if code := post("/attach/MM-1"); code != http.StatusInternalServerError || len(f.ranMatching("tmux kill-session -t =tb-")) != 1 {
+		t.Errorf("failed tmux setup: %d, ran %q; want 500 and the linked session closed", code, f.ran())
+	}
+}
+
+func TestCancelDevice(t *testing.T) {
+	s := &server{board: NewBoard(testConfig(t))}
+	now := time.Now()
+	code := normalizePairCode("ABCD1234")
+	s.pairings.add(&pairing{code: code, expires: now.Add(time.Hour)}, now)
+	cancel := func(header bool) int {
+		req := httptest.NewRequest("POST", "/devices/"+code+"/cancel", nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.SetPathValue("code", code)
+		if header {
+			req.Header.Set("X-Taskboard", "1")
+		}
+		rec := httptest.NewRecorder()
+		s.cancelDevice(rec, req)
+		return rec.Code
+	}
+	if got := cancel(false); got != http.StatusForbidden {
+		t.Errorf("cancel without X-Taskboard: %d, want 403", got)
+	}
+	if _, ok := s.pairings.status(code, now); !ok {
+		t.Fatal("a refused cancel dropped the pairing code")
+	}
+	if got := cancel(true); got != http.StatusNoContent {
+		t.Errorf("cancel: %d, want 204", got)
+	}
+	if _, ok := s.pairings.status(code, now); ok {
+		t.Error("the pairing code still works after cancelling it")
+	}
+}
+
+type fakeWorktree struct {
+	path, branch string
+	prunable     bool
+}
+
+// fakeLocal answers git, gh and tmux for one repo. New windows open as taskboard:4, and fail makes any
+// command starting with one of its prefixes exit non-zero.
+type fakeLocal struct {
+	mu        sync.Mutex
+	worktrees []fakeWorktree
+	branches  []string
+	windows   []string
+	status    map[string]string
+	unpushed  map[string]string
+	head      map[string]string
+	noTmux    bool
+	fail      []string
+}
+
+// update changes the fake while a server goroutine may be running commands.
+func (l *fakeLocal) update(change func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	change()
+}
+
+func (l *fakeLocal) handle(c cmdCall) ([]byte, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := c.String()
+	for _, p := range l.fail {
+		if strings.HasPrefix(s, p) {
+			return nil, fmt.Errorf("%s: exit status 1: %s failed", c.Name, p)
+		}
+	}
+	switch {
+	case strings.HasPrefix(s, "git worktree list"):
+		var b strings.Builder
+		for _, wt := range l.worktrees {
+			fmt.Fprintf(&b, "worktree %s\nHEAD abc\n", wt.path)
+			if wt.branch != "" {
+				fmt.Fprintf(&b, "branch refs/heads/%s\n", wt.branch)
+			} else {
+				b.WriteString("detached\n")
+			}
+			if wt.prunable {
+				b.WriteString("prunable gitdir file points to non-existent location\n")
+			}
+			b.WriteString("\n")
+		}
+		return []byte(b.String()), nil
+	case strings.HasPrefix(s, "git for-each-ref"):
+		return []byte(strings.Join(l.branches, "\n")), nil
+	case strings.HasPrefix(s, "git symbolic-ref"):
+		return []byte("origin/main\n"), nil
+	case strings.HasPrefix(s, "git status"):
+		return []byte(l.status[c.Dir]), nil
+	case strings.HasPrefix(s, "git rev-parse"):
+		if h, ok := l.head[c.Dir]; ok {
+			return []byte(h + "\n"), nil
+		}
+		return []byte("0000000\n"), nil
+	case strings.HasPrefix(s, "git log"):
+		return []byte(l.unpushed[c.Dir]), nil
+	case strings.HasPrefix(s, "tmux has-session"):
+		if l.noTmux {
+			return nil, errors.New("tmux: exit status 1: no server running")
+		}
+	case strings.HasPrefix(s, "tmux new-window"), strings.HasPrefix(s, "tmux new-session -d -s"):
+		return []byte("taskboard:4\n"), nil
+	case strings.HasPrefix(s, "tmux list-windows"):
+		var b strings.Builder
+		for i, w := range l.windows {
+			name, repo, _ := strings.Cut(w, "/")
+			fmt.Fprintf(&b, "taskboard:%d\t%s\t@%d\t\t%s\n", i+1, name, i+1, repo)
+		}
+		return []byte(b.String()), nil
+	case strings.HasPrefix(s, "tmux list-sessions"):
+		return nil, errors.New("tmux: exit status 1: no server running")
+	}
+	return nil, nil
+}
+
+func localConfig(t *testing.T) (*Config, RepoConfig) {
+	t.Helper()
+	cfg := testConfig(t)
+	dir := filepath.Join(t.TempDir(), "mattermost")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Repos = []RepoConfig{{Name: "mattermost/mattermost", Path: dir}}
+	cfg.AgentCommand, cfg.AgentResume = "agent {key}", "agent --resume"
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	return cfg, cfg.Repos[0]
+}
+
+func expand(cmds []string, vars map[string]string) []string {
+	out := make([]string, len(cmds))
+	for i, c := range cmds {
+		for k, v := range vars {
+			c = strings.ReplaceAll(c, "{"+k+"}", v)
+		}
+		out[i] = c
+	}
+	return out
+}
+
+const newWindowFormat = " -P -F #{session_name}:#{window_index}"
+
+func TestStartSessionCommands(t *testing.T) {
+	window := func(name, cmd string) []string {
+		return []string{
+			"tmux has-session -t =taskboard",
+			"tmux new-window -d -t =taskboard: -n " + name + " -c {path}" + newWindowFormat,
+			"tmux send-keys -t taskboard:4 -l " + cmd,
+			"tmux send-keys -t taskboard:4 Enter",
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		task    Task
+		plan    StartPlan
+		setup   func(*Config, *fakeLocal, string)
+		want    []string
+		wantErr string
+	}{
+		{name: "new branch", plan: StartPlan{Mode: StartNew, Branch: "MM-1-fix"}, want: append([]string{
+			"git check-ref-format --branch MM-1-fix",
+			"git symbolic-ref --short refs/remotes/origin/HEAD",
+			"git fetch origin main",
+			"git worktree add --no-track -b MM-1-fix {path} origin/main",
+		}, window("MM-1", "agent MM-1")...)},
+		{name: "new branch from a configured base", plan: StartPlan{Mode: StartNew, Branch: "MM-1-fix"},
+			setup: func(cfg *Config, _ *fakeLocal, _ string) { cfg.Repos[0].BaseBranch = "upstream/develop" },
+			want: append([]string{
+				"git check-ref-format --branch MM-1-fix",
+				"git fetch upstream develop",
+				"git worktree add --no-track -b MM-1-fix {path} upstream/develop",
+			}, window("MM-1", "agent MM-1")...)},
+		{name: "invalid branch", plan: StartPlan{Mode: StartNew, Branch: "MM-1..x"},
+			setup:   func(_ *Config, l *fakeLocal, _ string) { l.fail = []string{"git check-ref-format"} },
+			want:    []string{"git check-ref-format --branch MM-1..x"},
+			wantErr: "invalid branch name"},
+		{name: "existing branch", plan: StartPlan{Mode: StartBranch, Branch: "MM-1-old"},
+			want: append([]string{"git worktree add {path} MM-1-old"}, window("MM-1", "agent MM-1")...)},
+		{name: "open PR", plan: StartPlan{Mode: StartPR, PR: 5},
+			want: append([]string{"git worktree add --detach {path}", "gh pr checkout 5 --repo mattermost/mattermost"}, window("MM-1", "agent MM-1")...)},
+		{name: "ticketless PR", task: Task{Key: "mattermost/mattermost#5", NoTicket: true, PRSession: "mattermost-pr5"}, plan: StartPlan{Mode: StartPR, PR: 5},
+			want: append([]string{"git worktree add --detach {path}", "gh pr checkout 5 --repo mattermost/mattermost"}, window("mattermost-pr5", "agent ")...)},
+		{name: "PR checkout fails", plan: StartPlan{Mode: StartPR, PR: 5},
+			setup:   func(_ *Config, l *fakeLocal, _ string) { l.fail = []string{"gh pr checkout"} },
+			want:    []string{"git worktree add --detach {path}", "gh pr checkout 5 --repo mattermost/mattermost", "git worktree remove --force {path}"},
+			wantErr: "gh pr checkout failed"},
+		{name: "restore a deleted worktree", plan: StartPlan{Mode: StartRestore, Branch: "MM-1-fix"},
+			want: append([]string{"git worktree remove {path}", "git worktree add {path} MM-1-fix"}, window("MM-1", "agent --resume")...)},
+		{name: "restore without a branch", plan: StartPlan{Mode: StartRestore}, wantErr: "had no branch to restore"},
+		{name: "resume", plan: StartPlan{Mode: StartResume}, want: window("MM-1", "agent --resume")},
+		{name: "no tmux server", plan: StartPlan{Mode: StartResume},
+			setup: func(_ *Config, l *fakeLocal, _ string) { l.noTmux = true },
+			want: []string{
+				"tmux has-session -t =taskboard",
+				"tmux new-session -d -s taskboard -n MM-1 -c {path}" + newWindowFormat,
+				"tmux send-keys -t taskboard:4 -l agent --resume",
+				"tmux send-keys -t taskboard:4 Enter",
+			}},
+		{name: "folder already there", plan: StartPlan{Mode: StartNew, Branch: "MM-1-fix"},
+			setup:   func(_ *Config, _ *fakeLocal, path string) { os.MkdirAll(path, 0o755) },
+			wantErr: "already exists"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, r := localConfig(t)
+			l := &fakeLocal{}
+			p := c.plan
+			p.Repo, p.Path = r.Name, worktreePath(cfg, r, "MM-1")
+			if c.setup != nil {
+				c.setup(cfg, l, p.Path)
+			}
+			f := fakeCommands(t, l.handle)
+			task := c.task
+			if task.Key == "" {
+				task.Key = "MM-1"
+			}
+			target, err := startSession(t.Context(), cfg, task, p)
+			if c.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+					t.Errorf("err = %v, want one mentioning %q", err, c.wantErr)
+				}
+			} else if err != nil || target != "taskboard:4" {
+				t.Errorf("target %q, err %v", target, err)
+			}
+			if got, want := f.ran(), expand(c.want, map[string]string{"path": p.Path}); !slices.Equal(got, want) {
+				t.Errorf("ran\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			for _, call := range f.calls {
+				if call.Name == "git" && strings.HasPrefix(call.Args[0], "worktree") && call.Dir != r.Dir() {
+					t.Errorf("%s ran in %s, want the repo's checkout", call, call.Dir)
+				}
+			}
+		})
+	}
+}
+
+func TestCleanupCommands(t *testing.T) {
+	checks := []string{"git status --porcelain", "git rev-parse HEAD", "git log --format=%h %s HEAD --not --remotes"}
+	for _, c := range []struct {
+		name     string
+		wt       Worktree
+		pr       *PR
+		status   string
+		unpushed string
+		head     string
+		force    bool
+		want     []string
+		wantErr  error
+		kept     string
+	}{
+		{name: "clean", wt: Worktree{Branch: "MM-1-fix"},
+			want: append(slices.Clone(checks), "tmux kill-window -t taskboard:4", "git worktree remove {path}", "git branch -D MM-1-fix")},
+		{name: "uncommitted changes", wt: Worktree{Branch: "MM-1-fix"}, status: " M a.go\n",
+			want: checks, wantErr: errUnsafe},
+		{name: "unpushed commits", wt: Worktree{Branch: "MM-1-fix"}, unpushed: "abc123 wip\n",
+			want: checks, wantErr: errUnsafe},
+		{name: "forced keeps a branch with unpushed commits", wt: Worktree{Branch: "MM-1-fix"}, unpushed: "abc123 wip\n", force: true,
+			want: append(slices.Clone(checks), "tmux kill-window -t taskboard:4", "git worktree remove --force {path}"), kept: "MM-1-fix"},
+		{name: "forced gives detached commits a branch", wt: Worktree{}, unpushed: "abc123 wip\n", force: true,
+			want: append(slices.Clone(checks), "git branch {base} HEAD", "tmux kill-window -t taskboard:4", "git worktree remove --force {path}"), kept: "{base}"},
+		{name: "merged PR's head counts as pushed", wt: Worktree{Branch: "MM-1-fix"}, unpushed: "abc123 wip\n", head: "abc123",
+			pr:   &PR{State: "MERGED", HeadSHA: "abc123"},
+			want: append(slices.Clone(checks), "tmux kill-window -t taskboard:4", "git worktree remove {path}", "git branch -D MM-1-fix")},
+		{name: "deleted folder", wt: Worktree{Branch: "MM-1-fix", Missing: true},
+			want: []string{"git rev-parse refs/heads/MM-1-fix", "git log --format=%h %s refs/heads/MM-1-fix --not --remotes",
+				"tmux kill-window -t taskboard:4", "git worktree remove {path}", "git branch -D MM-1-fix"}},
+		{name: "main checkout only stops the session", wt: Worktree{Branch: "MM-1-fix", Main: true},
+			want: []string{"tmux kill-window -t taskboard:4"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, r := localConfig(t)
+			wt := c.wt
+			wt.Repo, wt.Path = r.Name, worktreePath(cfg, r, "MM-1")
+			l := &fakeLocal{status: map[string]string{wt.Path: c.status}, unpushed: map[string]string{wt.Path: c.unpushed, r.Dir(): c.unpushed},
+				head: map[string]string{wt.Path: c.head}}
+			f := fakeCommands(t, l.handle)
+			task := Task{Key: "MM-1", Worktree: &wt, Session: &Session{Target: "taskboard:4"}, PR: c.pr}
+			rm, err := cleanup(t.Context(), cfg, task, c.force)
+			if !errors.Is(err, c.wantErr) {
+				t.Errorf("err = %v, want %v", err, c.wantErr)
+			}
+			vars := map[string]string{"path": wt.Path, "base": filepath.Base(wt.Path)}
+			if got, want := f.ran(), expand(c.want, vars); !slices.Equal(got, want) {
+				t.Errorf("ran\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			if want := expand([]string{c.kept}, vars)[0]; rm.Kept != want {
+				t.Errorf("kept %q, want %q", rm.Kept, want)
+			}
+		})
+	}
+
+	cfg, r := localConfig(t)
+	f := fakeCommands(t, (&fakeLocal{}).handle)
+	if _, _, err := removeWorktree(t.Context(), cfg, &Worktree{Repo: r.Name, Path: r.Dir(), Main: true}, nil, nil, true); err == nil || len(f.ran()) != 0 {
+		t.Errorf("removing a main checkout: err %v, ran %q; want refused before any command", err, f.ran())
+	}
+}
+
+func TestReviewCommands(t *testing.T) {
+	cfg, r := localConfig(t)
+	dir := worktreePath(cfg, r, "pr7")
+	l := &fakeLocal{}
+	f := fakeCommands(t, l.handle)
+	link := PRLink{Repo: r.Name, Number: 7}
+	target, err := startReview(t.Context(), cfg, link)
+	want := []string{
+		"git fetch origin +refs/pull/7/head:refs/remotes/origin/pr/7",
+		"git worktree add --detach " + dir + " refs/remotes/origin/pr/7",
+		"gh pr checkout 7 --repo mattermost/mattermost --branch review/7",
+		"tmux has-session -t =taskboard",
+		"tmux new-window -d -t =taskboard: -n mattermost-pr7 -c " + dir + newWindowFormat,
+		"tmux send-keys -t taskboard:4 -l agent ",
+		"tmux send-keys -t taskboard:4 Enter",
+	}
+	if err != nil || target != "taskboard:4" || !slices.Equal(f.ran(), want) {
+		t.Errorf("start review: %q, %v, ran\n%s", target, err, strings.Join(f.ran(), "\n"))
+	}
+
+	f.reset()
+	l.fail = []string{"gh pr checkout"}
+	os.RemoveAll(dir)
+	if _, err := startReview(t.Context(), cfg, link); err == nil || len(f.ranMatching("git worktree remove --force "+dir)) != 1 || len(f.ranMatching("tmux")) != 0 {
+		t.Errorf("failed checkout: err %v, ran %q; want the worktree removed and no window", err, f.ran())
+	}
+
+	f.reset()
+	l.fail = nil
+	running := PRLink{Repo: r.Name, Number: 7, Review: &Review{Session: &Session{Target: "taskboard:2"}}}
+	if target, err := startReview(t.Context(), cfg, running); target != "taskboard:2" || err != nil || len(f.ran()) != 0 {
+		t.Errorf("review already running: %q, %v, ran %q; want its window and no commands", target, err, f.ran())
+	}
+
+	for _, c := range []struct {
+		branch string
+		want   []string
+		kept   string
+	}{
+		{"review/7", []string{"git branch -D review/7"}, ""},
+		{"my-fix", nil, "my-fix"},
+	} {
+		f.reset()
+		wt := &Worktree{Repo: r.Name, Path: dir, Branch: c.branch}
+		rm, err := cleanupReview(t.Context(), cfg, PRLink{Repo: r.Name, Number: 7, Review: &Review{Worktree: wt}}, false)
+		want := slices.Concat([]string{"git fetch origin +refs/pull/7/head:refs/remotes/origin/pr/7",
+			"git status --porcelain", "git rev-parse HEAD", "git log --format=%h %s HEAD --not --remotes",
+			"git worktree remove " + dir}, c.want, []string{"git update-ref -d refs/remotes/origin/pr/7"})
+		if err != nil || rm.Kept != c.kept || !slices.Equal(f.ran(), want) {
+			t.Errorf("clean up review on %s: kept %q, err %v, ran\n%s", c.branch, rm.Kept, err, strings.Join(f.ran(), "\n"))
+		}
+	}
+}
+
+func TestRepoSessionCommands(t *testing.T) {
+	cfg, r := localConfig(t)
+	f := fakeCommands(t, (&fakeLocal{}).handle)
+	p, window, err := repoSession(cfg, r, "spike")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := startRepoSession(t.Context(), cfg, p, window)
+	want := []string{
+		"git check-ref-format --branch spike",
+		"git symbolic-ref --short refs/remotes/origin/HEAD",
+		"git fetch origin main",
+		"git worktree add --no-track -b spike " + p.Path + " origin/main",
+		"tmux has-session -t =taskboard",
+		"tmux new-window -d -t =taskboard: -n mattermost-spike -c " + p.Path + newWindowFormat,
+		"tmux send-keys -t taskboard:4 -l agent ",
+		"tmux send-keys -t taskboard:4 Enter",
+		"tmux set-option -w -t taskboard:4 @taskboard_repo mattermost/mattermost",
+	}
+	if err != nil || target != "taskboard:4" || !slices.Equal(f.ran(), want) {
+		t.Errorf("repo session: %q, %v, ran\n%s", target, err, strings.Join(f.ran(), "\n"))
+	}
+}
+
+func TestSessionEndpoints(t *testing.T) {
+	cfg, r := localConfig(t)
+	cfg.AttachCommand = []string{"term", "{target}"}
+	wtPath := worktreePath(cfg, r, "MM-2")
+	l := &fakeLocal{worktrees: []fakeWorktree{{path: r.Dir(), branch: "master"}, {path: wtPath, branch: "MM-2-done"}},
+		status: map[string]string{}, unpushed: map[string]string{}}
+	f := fakeCommands(t, l.handle)
+	var started []string
+	prev := startCommand
+	startCommand = func(cmd *exec.Cmd) error {
+		started = cmd.Args
+		return nil
+	}
+	t.Cleanup(func() { startCommand = prev })
+	board := NewBoard(cfg)
+	board.snap = Snapshot{
+		Tasks: []Task{
+			{Key: "MM-1", Summary: "Fix it", Stage: StageTicket},
+			{Key: "MM-2", Summary: "Done", Stage: StageCleanup, Session: &Session{Key: "MM-2", Target: "taskboard:2"}},
+			{Key: r.Name + "#8", NoTicket: true, PRSession: "mattermost-pr8", Summary: "docs", Stage: StageInReview,
+				PR: &PR{Repo: r.Name, Number: 8, State: "OPEN", Branch: "docs"}},
+		},
+		Reviews: []PRLink{{Repo: r.Name, Number: 7, ReviewName: "mattermost-pr7", Role: RoleRequested}},
+		Repos:   []RepoRow{{Name: r.Name, Checkout: "mattermost", Windows: []Session{{Name: "mattermost-spike", Repo: r.Name, Target: "taskboard:5"}}}},
+	}
+	h := newServer(board, "")
+	post := func(path, form string) (int, map[string]any) {
+		t.Helper()
+		f.reset()
+		req := httptest.NewRequest("POST", path, strings.NewReader(form))
+		req.Host = "localhost"
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("X-Taskboard", "1")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var body map[string]any
+		json.Unmarshal(rec.Body.Bytes(), &body)
+		return rec.Code, body
+	}
+
+	if code, body := post("/start/MM-1", ""); code != http.StatusConflict || body["mode"] != "new" || body["branch"] != "MM-1-fix-it" {
+		t.Errorf("start without a branch: %d %v, want the new-branch plan to confirm", code, body)
+	}
+	if code, body := post("/start/MM-1", "branch=MM-1-fix-it&open=terminal"); code != http.StatusOK || body["target"] != "taskboard:4" || body["opened"] != true {
+		t.Errorf("start: %d %v", code, body)
+	}
+	if len(f.ranMatching("git worktree add --no-track -b MM-1-fix-it")) != 1 || !slices.Equal(started[:1], []string{"term"}) {
+		t.Errorf("start ran %q, opened %q; want a new worktree and the terminal opened", f.ran(), started)
+	}
+	if code, _ := post("/start/MM-1", "branch=other"); code != http.StatusBadRequest {
+		t.Errorf("start on a branch without the key: %d, want 400", code)
+	}
+	l.windows = []string{"MM-1"}
+	if code, body := post("/start/MM-1", ""); code != http.StatusOK || body["target"] != "taskboard:1" || len(f.ranMatching("git worktree add")) != 0 {
+		t.Errorf("start with a live window the snapshot missed: %d %v, ran %q; want that window", code, body, f.ran())
+	}
+
+	l.windows = []string{"MM-2"}
+	if code, _ := post("/stop/MM-2", ""); code != http.StatusNoContent || !slices.Equal(f.ranMatching("tmux kill-window"), []string{"tmux kill-window -t taskboard:1"}) {
+		t.Errorf("stop: %d, ran %q; want the live window killed", code, f.ran())
+	}
+	l.windows = nil
+	if code, _ := post("/stop/MM-2", ""); code != http.StatusNoContent || len(f.ranMatching("tmux kill-window")) != 0 {
+		t.Errorf("stop after the window closed: %d, ran %q", code, f.ran())
+	}
+
+	l.status[wtPath] = " M a.go\n"
+	if code, body := post("/cleanup/MM-2", ""); code != http.StatusConflict || body["uncommitted"] == nil || len(f.ranMatching("git worktree remove")) != 0 {
+		t.Errorf("clean up with changes: %d %v, ran %q; want 409 listing them and nothing removed", code, body, f.ran())
+	}
+	if code, _ := post("/cleanup/MM-2", "force=1"); code != http.StatusOK || len(f.ranMatching("git worktree remove --force "+wtPath)) != 1 {
+		t.Errorf("forced clean-up: %d, ran %q", code, f.ran())
+	}
+
+	pr8 := worktreePath(cfg, r, "pr8")
+	if code, body := post("/start/mattermost-pr8", ""); code != http.StatusOK || body["target"] != "taskboard:4" ||
+		len(f.ranMatching("git worktree add --detach "+pr8)) != 1 || len(f.ranMatching("tmux new-window -d -t =taskboard: -n mattermost-pr8 -c "+pr8)) != 1 {
+		t.Errorf("ticketless PR start: %d %v, ran %q", code, body, f.ran())
+	}
+	if code, _ := post("/start/"+url.PathEscape(r.Name+"#8"), ""); code != http.StatusNotFound {
+		t.Errorf("ticketless PR start by key: %d, want 404 since its routes use the session name", code)
+	}
+	board.snap.Tasks[2].Session = &Session{Name: "mattermost-pr8", Target: "taskboard:3"}
+	l.windows = []string{"mattermost-pr8"}
+	if code, _ := post("/stop/mattermost-pr8", ""); code != http.StatusNoContent || len(f.ranMatching("tmux kill-window -t taskboard:1")) != 1 {
+		t.Errorf("ticketless PR stop: %d, ran %q", code, f.ran())
+	}
+	l.windows = nil
+
+	if code, body := post("/review/start/mattermost-pr7", ""); code != http.StatusOK || body["target"] != "taskboard:4" {
+		t.Errorf("review start: %d %v, ran %q", code, body, f.ran())
+	}
+	board.snap.Reviews[0].Review = &Review{Session: &Session{Target: "taskboard:3"}}
+	l.windows = []string{"mattermost-pr7"}
+	if code, _ := post("/review/stop/mattermost-pr7", ""); code != http.StatusNoContent || len(f.ranMatching("tmux kill-window -t taskboard:1")) != 1 {
+		t.Errorf("review stop: %d, ran %q", code, f.ran())
+	}
+	l.windows = nil
+	l.worktrees = append(l.worktrees, fakeWorktree{path: worktreePath(cfg, r, "pr7"), branch: "review/7"})
+	if code, _ := post("/review/cleanup/mattermost-pr7", ""); code != http.StatusOK || len(f.ranMatching("git branch -D review/7")) != 1 {
+		t.Errorf("review clean-up: %d, ran %q", code, f.ran())
+	}
+
+	if code, body := post("/repo/start/mattermost/mattermost", "name=spike2"); code != http.StatusOK || body["id"] != "mattermost-spike2" || body["target"] != "taskboard:4" {
+		t.Errorf("repo start: %d %v, ran %q", code, body, f.ran())
+	}
+	l.windows = []string{"mattermost-spike/mattermost/mattermost"}
+	if code, _ := post("/repo/stop/mattermost-spike", ""); code != http.StatusNoContent || len(f.ranMatching("tmux kill-window -t taskboard:1")) != 1 {
+		t.Errorf("repo stop: %d, ran %q", code, f.ran())
+	}
+}
+
+func TestFindWindow(t *testing.T) {
+	cfg := testConfig(t)
+	fakeCommands(t, (&fakeLocal{windows: []string{"MM-1-fix", "mattermost-pr7", "mattermost-spike/mattermost/mattermost"}}).handle)
+	for id, want := range map[string]string{"MM-1": "taskboard:1", "mattermost-pr7": "taskboard:2", "mattermost-spike": "taskboard:3", "MM-2": ""} {
+		if got, ok := findWindow(t.Context(), cfg, id); got != want || ok != (want != "") {
+			t.Errorf("findWindow(%q) = %q, %v; want %q", id, got, ok, want)
+		}
+	}
+}
+
+// fakePTY stands in for tmux attach: the server gets one end of a socket pair and the test the other.
+func fakePTY(t *testing.T) chan *os.File {
+	t.Helper()
+	peers := make(chan *os.File, 4)
+	prev := attachPTY
+	attachPTY = func(string) (*os.File, func(), error) {
+		fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, fd := range fds {
+			syscall.SetNonblock(fd, true)
+		}
+		peer := os.NewFile(uintptr(fds[1]), "peer")
+		t.Cleanup(func() { peer.Close() })
+		peers <- peer
+		return os.NewFile(uintptr(fds[0]), "pty"), func() {}, nil
+	}
+	t.Cleanup(func() { attachPTY = prev })
+	return peers
+}
+
+func closeReason(t *testing.T, ctx context.Context, conn *websocket.Conn) (websocket.StatusCode, string) {
+	t.Helper()
+	for {
+		if _, _, err := conn.Read(ctx); err != nil {
+			var ce websocket.CloseError
+			if !errors.As(err, &ce) {
+				t.Fatalf("read: %v, want a close", err)
+			}
+			return ce.Code, ce.Reason
+		}
+	}
+}
+
+func TestTerminalSocket(t *testing.T) {
+	cfg, r := localConfig(t)
+	l := &fakeLocal{worktrees: []fakeWorktree{{path: r.Dir(), branch: "master"}}, windows: []string{"MM-1"}}
+	f := fakeCommands(t, l.handle)
+	peers := fakePTY(t)
+	board := NewBoard(cfg)
+	board.snap.Tasks = []Task{{Key: "MM-1", Summary: "Fix it", Session: &Session{Key: "MM-1", Target: "taskboard:1"}}}
+	srv := httptest.NewServer(newServer(board, ""))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dial := func() *websocket.Conn {
+		t.Helper()
+		conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/term/MM-1/ws", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+
+	conn := dial()
+	peer := <-peers
+	if err := conn.Write(ctx, websocket.MessageBinary, []byte("ls\n")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := io.ReadAtLeast(peer, buf, 3); err != nil || string(buf[:n]) != "ls\n" {
+		t.Errorf("keys reached the terminal as %q, %v", buf[:n], err)
+	}
+	for _, msg := range []string{`{"cols":120,"rows":40}`, "pause", "resume"} {
+		if err := conn.Write(ctx, websocket.MessageText, []byte(msg)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	peer.Write([]byte("output"))
+	if typ, data, err := conn.Read(ctx); err != nil || typ != websocket.MessageBinary || string(data) != "output" {
+		t.Errorf("terminal output reached the page as %v %q, %v", typ, data, err)
+	}
+	peer.Close()
+	if code, reason := closeReason(t, ctx, conn); code != websocket.StatusNormalClosure || reason != "detached" {
+		t.Errorf("terminal closed with the window still open: %d %q, want normal and detached", code, reason)
+	}
+	// The handler closes the linked session after sending the close frame.
+	for deadline := time.Now().Add(5 * time.Second); len(f.ranMatching("tmux kill-session -t =tb-")) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("ran %q, want the linked session closed", f.ran())
+		}
+	}
+
+	conn = dial()
+	peer = <-peers
+	l.update(func() { l.windows = nil })
+	peer.Close()
+	if code, reason := closeReason(t, ctx, conn); code != websocket.StatusNormalClosure || reason != "ended" {
+		t.Errorf("terminal closed with the window: %d %q, want normal and ended", code, reason)
+	}
+
+	conn = dial()
+	if code, reason := closeReason(t, ctx, conn); code != closeNoSession || reason != "start" {
+		t.Errorf("no window and no worktree: %d %q, want %d and start", code, reason, closeNoSession)
+	}
+	l.update(func() {
+		l.worktrees = append(l.worktrees, fakeWorktree{path: worktreePath(cfg, r, "MM-1"), branch: "MM-1-fix"})
+	})
+	conn = dial()
+	if code, reason := closeReason(t, ctx, conn); code != closeNoSession || reason != "resume" {
+		t.Errorf("no window but a worktree: %d %q, want %d and resume", code, reason, closeNoSession)
+	}
+}
+
+func TestScanLocal(t *testing.T) {
+	cfg, r := localConfig(t)
+	wt := worktreePath(cfg, r, "MM-1")
+	plans := filepath.Join(wt, "plans")
+	if err := os.MkdirAll(plans, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"MM-1-fix.md":   "---\nstatus: approved\n---\n# Plan\n",
+		"MM-2-later.md": "---\nstatus: backlog\n---\n# Later\n",
+		"notes.md":      "no key, so not a plan",
+		"MM-3.txt":      "not Markdown",
+	} {
+		os.WriteFile(filepath.Join(plans, name), []byte(content), 0o644)
+	}
+	l := &fakeLocal{worktrees: []fakeWorktree{{path: r.Dir(), branch: "master"}, {path: wt, branch: "MM-1-fix"}}, windows: []string{"MM-1"}}
+	fakeCommands(t, l.handle)
+	loc := scanLocal(t.Context(), cfg)
+	if len(loc.worktrees) != 2 || loc.worktrees[1].Key != "MM-1" || len(loc.windows) != 1 || len(loc.errs) != 0 {
+		t.Errorf("scanLocal = %+v", loc)
+	}
+	slices.SortFunc(loc.plans, func(a, b Plan) int { return strings.Compare(a.Key, b.Key) })
+	if len(loc.plans) != 2 || loc.plans[0].Key != "MM-1" || !loc.plans[0].Approved || loc.plans[0].Branch != "MM-1-fix" ||
+		loc.plans[0].RelPath != "plans/MM-1-fix.md" || loc.plans[1].Key != "MM-2" || !loc.plans[1].Backlog {
+		t.Errorf("plans = %+v, want MM-1 approved and MM-2 in the backlog", loc.plans)
+	}
+
+	l.update(func() { l.fail = []string{"git worktree list"} })
+	if loc := scanLocal(t.Context(), cfg); len(loc.worktrees) != 0 || !hasErrorPrefix(loc.errs, "mattermost/mattermost worktrees: ") {
+		t.Errorf("failed worktree list: %+v", loc)
+	}
+}
+
+func TestResumeReview(t *testing.T) {
+	cfg, r := localConfig(t)
+	dir := worktreePath(cfg, r, "pr7")
+	f := fakeCommands(t, (&fakeLocal{}).handle)
+	window := []string{
+		"tmux has-session -t =taskboard",
+		"tmux new-window -d -t =taskboard: -n mattermost-pr7 -c " + dir + newWindowFormat,
+		"tmux send-keys -t taskboard:4 -l agent --resume",
+		"tmux send-keys -t taskboard:4 Enter",
+	}
+	l := PRLink{Repo: r.Name, Number: 7, Review: &Review{Worktree: &Worktree{Repo: r.Name, Path: dir, Branch: "review/7"}}}
+	if _, err := startReview(t.Context(), cfg, l); err != nil || !slices.Equal(f.ran(), window) {
+		t.Errorf("resume review: %v, ran\n%s", err, strings.Join(f.ran(), "\n"))
+	}
+	f.reset()
+	l.Review.Worktree.Missing = true
+	want := append([]string{"git worktree remove " + dir, "git worktree add " + dir + " review/7"}, window...)
+	if _, err := startReview(t.Context(), cfg, l); err != nil || !slices.Equal(f.ran(), want) {
+		t.Errorf("restore review: %v, ran\n%s", err, strings.Join(f.ran(), "\n"))
+	}
+
+	board := NewBoard(cfg)
+	board.snap.Reviews = []PRLink{{Repo: r.Name, Number: 7, ReviewName: "mattermost-pr7"}}
+	s := &server{board: board}
+	if kind := s.restartKind(t.Context(), cfg, "mattermost-pr7"); kind != "start" {
+		t.Errorf("review without a worktree restarts with %q, want start", kind)
+	}
+	fakeCommands(t, (&fakeLocal{worktrees: []fakeWorktree{{path: r.Dir(), branch: "master"}, {path: dir}}}).handle)
+	if kind := s.restartKind(t.Context(), cfg, "mattermost-pr7"); kind != "resume" {
+		t.Errorf("review with a worktree restarts with %q, want resume", kind)
+	}
+}
+
+func TestGitHubRateResetFallback(t *testing.T) {
+	reset := time.Now().Add(40 * time.Minute).Truncate(time.Second)
+	f := fakeCommands(t, func(c cmdCall) ([]byte, error) {
+		return []byte(strconv.FormatInt(reset.Unix(), 10) + "\n"), nil
+	})
+	b := NewBoard(testConfig(t))
+	b.pauseAfter(t.Context(), errors.New("gh: API rate limit exceeded for user ID 1"), ghRate{}, time.Now())
+	if !b.ghPause.until.Equal(reset) || !slices.Equal(f.ran(), []string{"gh api rate_limit --jq .resources.graphql.reset"}) {
+		t.Errorf("paused until %v after running %q, want %v from gh api rate_limit", b.ghPause.until, f.ran(), reset)
+	}
+	fakeCommands(t, func(cmdCall) ([]byte, error) { return []byte("soon"), nil })
+	if got := ghRateReset(t.Context()); !got.IsZero() {
+		t.Errorf("unparseable reset = %v, want zero", got)
+	}
+}
+
+func TestSweepLinked(t *testing.T) {
+	old := time.Now().Add(-time.Hour).Unix()
+	f := fakeCommands(t, func(c cmdCall) ([]byte, error) {
+		if c.Args[0] == "list-sessions" {
+			return fmt.Appendf(nil, "taskboard\t\t1\t%d\ntb-stale\t1\t0\t%d\ntb-live\t1\t1\t%d\n", old, old, old), nil
+		}
+		return nil, nil
+	})
+	sweepLinked(t.Context())
+	if got := f.ranMatching("tmux kill-session"); !slices.Equal(got, []string{"tmux kill-session -t =tb-stale"}) {
+		t.Errorf("killed %q, want only the never-attached linked session", got)
+	}
+}
+
+func TestNativeAttachReviewAndRepo(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.AttachCommand = []string{"term", "{target}"}
+	board := NewBoard(cfg)
+	board.snap.Reviews = []PRLink{
+		{Repo: "mattermost/mattermost", Number: 7, ReviewName: "mattermost-pr7", Review: &Review{Session: &Session{Target: "work:7"}}},
+		{Repo: "mattermost/mattermost", Number: 8, ReviewName: "mattermost-pr8"},
+	}
+	board.snap.Repos = []RepoRow{{Name: "mattermost/mattermost", Windows: []Session{{Name: "mattermost-spike", Repo: "mattermost/mattermost", Target: "work:9"}}}}
+	h := newServer(board, "")
+	f := fakeCommands(t, func(cmdCall) ([]byte, error) { return nil, nil })
+	var started int
+	prev := startCommand
+	startCommand = func(*exec.Cmd) error {
+		started++
+		return nil
+	}
+	t.Cleanup(func() { startCommand = prev })
+	for path, want := range map[string]string{
+		"/review/attach/mattermost-pr7": "tmux select-window -t {linked}:7",
+		"/repo/attach/mattermost-spike": "tmux select-window -t {linked}:9",
+		"/review/attach/mattermost-pr8": "",
+	} {
+		f.reset()
+		req := httptest.NewRequest("POST", path, nil)
+		req.Host = "localhost"
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("X-Taskboard", "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if want == "" {
+			if rec.Code != http.StatusNotFound || len(f.ran()) != 0 {
+				t.Errorf("POST %s: %d, ran %q; want 404 for a review without a session", path, rec.Code, f.ran())
+			}
+			continue
+		}
+		ran := f.ran()
+		if rec.Code != http.StatusNoContent || len(ran) == 0 || ran[len(ran)-1] != strings.ReplaceAll(want, "{linked}", strings.Fields(ran[0])[6]) {
+			t.Errorf("POST %s: %d, ran %q", path, rec.Code, ran)
+		}
+	}
+	if started != 2 {
+		t.Errorf("started %d attach commands, want 2", started)
 	}
 }
