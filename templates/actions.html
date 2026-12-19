@@ -82,5 +82,12 @@ async function askNewBranch(key, plan) {
   if (data?.get("repo")) try { localStorage.setItem(repoKey(key), data.get("repo")); } catch {}
   return data;
 }
+function askStart(id, plan) {
+  if (plan.mode !== "repo") return askNewBranch(id, plan);
+  return ask("New session in " + plan.repo, [
+    el("p", { textContent: "This creates the worktree " + plan.checkout + "-<name> on a new branch <name> from the repo's base branch, and opens the agent there." }),
+    el("label", { textContent: "Name" }, el("input", { name: "name", value: plan.name, required: true, spellcheck: false, autocomplete: "off" })),
+  ], "Start");
+}
 </script>
 {{end}}

@@ -32,19 +32,22 @@ import (
 var templateFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
-	"ageTone":      func(t time.Time) string { return ageTone(t, time.Now()) },
-	"dateLabel":    func(t time.Time) string { return dateLabel(t, time.Now()) },
-	"isToday":      func(t time.Time) bool { return isToday(t, time.Now()) },
-	"iso":          func(t time.Time) string { return t.Format(time.RFC3339) },
-	"slug":         slug,
-	"join":         strings.Join,
-	"shortHome":    shortenHome,
-	"taskControls": taskControls,
-	"prControls":   prControls,
-	"repoRow":      repoRow,
-	"row":          func(t Task, d indexData) taskRow { return taskRow{t, d} },
-	"prRow":        func(l PRLink, d indexData, canAdd bool) prRow { return prRow{l, d, canAdd} },
-	"extVersion":   extensionVersion,
+	"ageTone":            func(t time.Time) string { return ageTone(t, time.Now()) },
+	"dateLabel":          func(t time.Time) string { return dateLabel(t, time.Now()) },
+	"isToday":            func(t time.Time) bool { return isToday(t, time.Now()) },
+	"iso":                func(t time.Time) string { return t.Format(time.RFC3339) },
+	"slug":               slug,
+	"join":               strings.Join,
+	"shortHome":          shortenHome,
+	"taskControls":       taskControls,
+	"prControls":         prControls,
+	"row":                func(t Task, d indexData) taskRow { return taskRow{t, d} },
+	"prRow":              func(l PRLink, d indexData, canAdd bool) prRow { return prRow{l, d, canAdd} },
+	"repoRow":            func(r RepoRow, d indexData) repoRow { return repoRow{r, d} },
+	"settingsRepo":       settingsRepo,
+	"repoControls":       repoControls,
+	"repoWindowControls": repoWindowControls,
+	"extVersion":         extensionVersion,
 }).ParseFS(templateFS, "templates/*.html"))
 
 func slug(name string) string {
@@ -98,9 +101,10 @@ type server struct {
 const (
 	sectionReviews    = "Reviews"
 	sectionOtherRepos = "Other repos"
+	sectionRepos      = "Repo sessions"
 )
 
-var sectionOrder = []string{groupNeedsYou, sectionReviews, groupWaiting, groupInProgress, groupCleanup, groupEpics, groupNotStarted, sectionOtherRepos, groupDone}
+var sectionOrder = []string{groupNeedsYou, sectionReviews, groupWaiting, groupInProgress, groupCleanup, groupEpics, groupNotStarted, sectionRepos, sectionOtherRepos, groupPlans, groupDone}
 
 type section struct {
 	Name   string
@@ -109,9 +113,17 @@ type section struct {
 	Epics  []EpicGroup
 	PRs    []PRLink
 	CanAdd bool
+	Repos  []RepoRow
 }
 
-func (s section) Count() int { return len(s.Tasks) + len(s.Epics) + len(s.PRs) }
+// Count leaves out the repo rows themselves, so Repo sessions counts open windows.
+func (s section) Count() int {
+	n := len(s.Tasks) + len(s.Epics) + len(s.PRs)
+	for _, r := range s.Repos {
+		n += len(r.Windows)
+	}
+	return n
+}
 
 type taskRow struct {
 	Task
@@ -122,6 +134,11 @@ type prRow struct {
 	PRLink
 	Page   indexData
 	CanAdd bool
+}
+
+type repoRow struct {
+	RepoRow
+	Page indexData
 }
 
 type navItem struct {
@@ -151,21 +168,23 @@ type indexData struct {
 // controls says which session buttons a row shows; an empty ID shows none. Native buttons open a terminal
 // on the taskboard machine; web ones open the browser terminal.
 type controls struct {
-	ID      string
-	Group   string
-	Path    string
-	Session bool
-	Native  bool
-	Web     bool
-	Stop    bool
-	Start   string
-	Clean   string
-	Repo    string
-	Clone   string
+	ID       string
+	Group    string
+	Path     string
+	Session  bool
+	Native   bool
+	Web      bool
+	Stop     bool
+	Start    string
+	WebStart string
+	Clean    string
+	Repo     string
+	Clone    string
 }
 
 func taskControls(t Task, d indexData) controls {
-	c := controls{ID: t.Key, Group: t.Key, Session: t.Session != nil}
+	id := t.SessionID()
+	c := controls{ID: id, Group: t.Key, Session: t.Session != nil, WebStart: "/term/" + id + "?start=1"}
 	if t.NoCheckout && t.PR != nil && t.Session == nil && t.Worktree == nil && (t.CanStart() || t.NoTicket && t.Stage != StageDone) {
 		if d.CanAct {
 			c.Repo, c.Clone = t.PR.Repo, "Clone repo"
@@ -194,7 +213,7 @@ func prControls(p PRLink, d indexData) controls {
 	if p.ReviewName == "" {
 		return controls{}
 	}
-	c := controls{ID: p.ReviewName, Group: p.Group(), Path: "/review", Repo: p.Repo}
+	c := controls{ID: p.ReviewName, Group: p.Group(), Path: "/review", Repo: p.Repo, WebStart: "/term/" + p.ReviewName + "?start=1"}
 	if p.NoCheckout {
 		if d.CanAct {
 			c.Clone = "Clone repo"
@@ -220,6 +239,17 @@ func prControls(p PRLink, d indexData) controls {
 	return c
 }
 
+func repoControls(r RepoRow, d indexData) controls {
+	if !d.CanAct {
+		return controls{}
+	}
+	return controls{ID: r.Name, Group: r.Checkout, Path: "/repo", Native: d.Native, Web: true, Start: "New session", WebStart: "/repo/term/" + r.Name}
+}
+
+func repoWindowControls(w Session, d indexData) controls {
+	return controls{ID: w.Name, Group: w.Name, Path: "/repo", Session: true, Native: d.Native, Web: d.CanAct, Stop: d.CanAct}
+}
+
 type settingsData struct {
 	Config     *Config
 	ConfigPath string
@@ -235,7 +265,7 @@ type repoField struct {
 	Path string
 }
 
-func repoRow(c *Config, r RepoConfig) repoField {
+func settingsRepo(c *Config, r RepoConfig) repoField {
 	return repoField{RepoConfig: r, Path: c.displayPath(r.Path)}
 }
 
@@ -304,7 +334,8 @@ func newServer(board *Board, configPath string) http.Handler {
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.HandleFunc("GET /version", s.version)
 	mux.HandleFunc("GET /plan/{key}", s.plan)
-	mux.HandleFunc("POST /approve/{key}", s.approve)
+	mux.HandleFunc("POST /approve/{key}", s.planStatusHandler(planApproved))
+	mux.HandleFunc("POST /backlog/{key}", s.planStatusHandler(planBacklog))
 	mux.HandleFunc("POST /attach/{key}", s.attach)
 	mux.HandleFunc("POST /start/{key}", s.start)
 	mux.HandleFunc("POST /stop/{key}", s.stop)
@@ -313,6 +344,10 @@ func newServer(board *Board, configPath string) http.Handler {
 	mux.HandleFunc("POST /review/start/{name}", s.reviewStart)
 	mux.HandleFunc("POST /review/stop/{name}", s.reviewStop)
 	mux.HandleFunc("POST /review/cleanup/{name}", s.reviewCleanup)
+	mux.HandleFunc("POST /repo/attach/{name}", s.repoAttach)
+	mux.HandleFunc("POST /repo/start/{repo...}", s.repoStart)
+	mux.HandleFunc("POST /repo/stop/{name}", s.repoStop)
+	mux.HandleFunc("GET /repo/term/{repo...}", s.repoTermPage)
 	mux.HandleFunc("POST /refresh", s.refresh)
 	mux.HandleFunc("POST /highlight", s.highlight)
 	mux.HandleFunc("POST /repos/add", s.addRepo)
@@ -409,11 +444,13 @@ func (s *server) index(w http.ResponseWriter, r *http.Request) {
 			sec = section{Name: name, PRs: snap.Reviews}
 		case sectionOtherRepos:
 			sec = section{Name: name, PRs: snap.OtherPRs, CanAdd: data.CanAct}
+		case sectionRepos:
+			sec = section{Name: name, Repos: snap.Repos}
 		}
-		if sec.Count() == 0 {
+		if sec.Count() == 0 && !(data.CanAct && len(sec.Repos) > 0) {
 			continue
 		}
-		if sec.PRs == nil {
+		if sec.PRs == nil && sec.Repos == nil {
 			sec.Legend, legend = legend, false
 		}
 		data.Sections = append(data.Sections, sec)
@@ -497,36 +534,38 @@ func planHash(content []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// approve takes the hash of the plan the page showed, so a plan the agent rewrote since can't be approved unread.
-func (s *server) approve(w http.ResponseWriter, r *http.Request) {
-	_, t, release, ok := s.action(w, r)
-	if !ok {
-		return
-	}
-	defer release()
-	if t.Plan == nil {
-		http.Error(w, t.Key+" has no plan", http.StatusNotFound)
-		return
-	}
-	content, err := os.ReadFile(t.Plan.Path)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if planHash(content) != r.FormValue("hash") {
-		http.Error(w, "The plan has changed since this page loaded. Reload it and review it again.", http.StatusConflict)
-		return
-	}
-	if !planApproved(content) {
-		if err := os.WriteFile(t.Plan.Path, approvePlan(content), 0o644); err != nil {
+// planStatusHandler takes the hash of the plan the page showed, so a plan the agent rewrote since can't be approved unread.
+func (s *server) planStatusHandler(status string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, t, release, ok := s.action(w, r)
+		if !ok {
+			return
+		}
+		defer release()
+		if t.Plan == nil {
+			http.Error(w, t.Key+" has no plan", http.StatusNotFound)
+			return
+		}
+		content, err := os.ReadFile(t.Plan.Path)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if planHash(content) != r.FormValue("hash") {
+			http.Error(w, "The plan has changed since this page loaded. Reload it and review it again.", http.StatusConflict)
+			return
+		}
+		if planStatus(content) != status {
+			if err := os.WriteFile(t.Plan.Path, setPlanStatus(content, status), 0o644); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		ctx, cancel := actionContext()
+		defer cancel()
+		s.board.LocalChanged(ctx)
+		w.WriteHeader(http.StatusNoContent)
 	}
-	ctx, cancel := actionContext()
-	defer cancel()
-	s.board.LocalChanged(ctx)
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // The custom header forces a CORS preflight, which this server never answers, so other sites cannot trigger it.
@@ -534,7 +573,7 @@ func (s *server) attach(w http.ResponseWriter, r *http.Request) {
 	if !s.allowNative(w, r) {
 		return
 	}
-	t, ok := s.board.Task(r.PathValue("key"))
+	t, ok := s.board.SessionTask(r.PathValue("key"))
 	if !ok || t.Session == nil {
 		http.NotFound(w, r)
 		return
@@ -552,6 +591,18 @@ func (s *server) reviewAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.openNative(w, l.Review.Session.Target)
+}
+
+func (s *server) repoAttach(w http.ResponseWriter, r *http.Request) {
+	if !s.allowNative(w, r) {
+		return
+	}
+	win, ok := s.board.RepoWindow(r.PathValue("name"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	s.openNative(w, win.Target)
 }
 
 // Native terminals open on the taskboard machine, so only a browser on that machine may ask for one.
@@ -584,8 +635,16 @@ func runAttach(cfg *Config, target string) error {
 	}
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Env = withoutEnv(os.Environ(), "TMUX")
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
 		closeLinked(linked)
+		return err
+	}
+	return nil
+}
+
+// startCommand is replaced in tests, which never run real commands.
+var startCommand = func(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
 		return err
 	}
 	go cmd.Wait()
@@ -620,8 +679,8 @@ func (s *server) action(w http.ResponseWriter, r *http.Request) (*Config, Task, 
 	if !s.allowAction(w, r) {
 		return nil, Task{}, nil, false
 	}
-	t, ok := s.board.Task(r.PathValue("key"))
-	if !ok || t.NoTicket {
+	t, ok := s.board.SessionTask(r.PathValue("key"))
+	if !ok {
 		http.NotFound(w, r)
 		return nil, Task{}, nil, false
 	}
@@ -690,7 +749,7 @@ func (s *server) start(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		target, err = startSession(ctx, cfg, t.Key, plan)
+		target, err = startSession(ctx, cfg, t, plan)
 		s.board.LocalChanged(ctx)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -701,9 +760,12 @@ func (s *server) start(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) startDone(w http.ResponseWriter, r *http.Request, cfg *Config, target string) {
-	opened := r.FormValue("open") == "terminal" && s.accessOf(r) == local && len(cfg.AttachCommand) > 0 &&
+	writeJSON(w, http.StatusOK, map[string]any{"target": target, "opened": s.openIfAsked(r, cfg, target)})
+}
+
+func (s *server) openIfAsked(r *http.Request, cfg *Config, target string) bool {
+	return r.FormValue("open") == "terminal" && s.accessOf(r) == local && len(cfg.AttachCommand) > 0 &&
 		runAttach(cfg, target) == nil
-	writeJSON(w, http.StatusOK, map[string]any{"target": target, "opened": opened})
 }
 
 func (s *server) stop(w http.ResponseWriter, r *http.Request) {
@@ -840,6 +902,71 @@ func (s *server) reviewCleanup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rm)
 }
 
+// repoStart answers a request without a name with a suggested one, for the page to ask with.
+func (s *server) repoStart(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAction(w, r) {
+		return
+	}
+	cfg := s.board.Config()
+	repo, ok := cfg.repo(r.PathValue("repo"))
+	if !ok || repo.Path == "" {
+		http.NotFound(w, r)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		writeJSON(w, http.StatusConflict, map[string]string{"mode": "repo", "repo": repo.Name, "checkout": checkoutName(repo), "name": repoSessionName(time.Now())})
+		return
+	}
+	plan, window, err := repoSession(cfg, repo, name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	release, ok := s.claim(w, window)
+	if !ok {
+		return
+	}
+	defer release()
+	ctx, cancel := actionContext()
+	defer cancel()
+	target, err := startRepoSession(ctx, cfg, plan, window)
+	s.board.LocalChanged(ctx)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"target": target, "opened": s.openIfAsked(r, cfg, target), "id": window})
+}
+
+func (s *server) repoStop(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAction(w, r) {
+		return
+	}
+	name := r.PathValue("name")
+	if _, ok := s.board.RepoWindow(name); !ok {
+		http.NotFound(w, r)
+		return
+	}
+	release, ok := s.claim(w, name)
+	if !ok {
+		return
+	}
+	defer release()
+	ctx, cancel := actionContext()
+	defer cancel()
+	var err error
+	if win, ok := liveRepoWindow(ctx, s.board.Config(), name); ok {
+		err = stopSession(ctx, &win)
+	}
+	s.board.LocalChanged(ctx)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -863,7 +990,7 @@ func (s *server) settings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.board.Config()
-	render(w, r, "settings.html", settingsData{Config: cfg, NewRepo: repoRow(cfg, RepoConfig{}), ConfigPath: s.configPath, Listen: s.listen, TLSListen: s.tlsListen, Remote: s.remoteAccess()})
+	render(w, r, "settings.html", settingsData{Config: cfg, NewRepo: settingsRepo(cfg, RepoConfig{}), ConfigPath: s.configPath, Listen: s.listen, TLSListen: s.tlsListen, Remote: s.remoteAccess()})
 }
 
 func (s *server) saveSettings(w http.ResponseWriter, r *http.Request) {

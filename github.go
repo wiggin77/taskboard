@@ -73,7 +73,9 @@ type ghPRNode struct {
 	ReviewDecision string    `json:"reviewDecision"`
 	UpdatedAt      time.Time `json:"updatedAt"`
 	MergedAt       time.Time `json:"mergedAt"`
-	Repository     struct {
+	// Issue searches decode into the same node, and only they fill StateReason.
+	StateReason string `json:"stateReason"`
+	Repository  struct {
 		NameWithOwner string `json:"nameWithOwner"`
 	} `json:"repository"`
 	Author struct {
@@ -82,6 +84,14 @@ type ghPRNode struct {
 	ReviewRequests struct {
 		Nodes []ghReviewRequest `json:"nodes"`
 	} `json:"reviewRequests"`
+	ClosingIssuesReferences struct {
+		Nodes []struct {
+			Number     int `json:"number"`
+			Repository struct {
+				NameWithOwner string `json:"nameWithOwner"`
+			} `json:"repository"`
+		} `json:"nodes"`
+	} `json:"closingIssuesReferences"`
 	Commits struct {
 		Nodes []struct {
 			Commit struct {
@@ -106,8 +116,34 @@ type ghReviewRequest struct {
 	} `json:"requestedReviewer"`
 }
 
+// key falls back to an issue the PR closes, so "Fixes #42" joins a PR whose branch doesn't name the issue key.
 func (n ghPRNode) key(cfg *Config) string {
-	return cmp.Or(cfg.findKey(n.HeadRefName), cfg.findKey(n.Title))
+	if k := cmp.Or(cfg.findKey(n.HeadRefName), cfg.findKey(n.Title)); k != "" {
+		return k
+	}
+	for _, ref := range n.ClosingIssuesReferences.Nodes {
+		if k := cfg.issueKey(ref.Repository.NameWithOwner, ref.Number); k != "" {
+			return k
+		}
+	}
+	return ""
+}
+
+func (n ghPRNode) ticket(cfg *Config) Ticket {
+	status := "Open"
+	switch {
+	case n.State == "CLOSED" && n.StateReason == "NOT_PLANNED":
+		status = "Closed, not planned"
+	case n.State == "CLOSED":
+		status = "Closed"
+	}
+	return Ticket{
+		Key:     cfg.issueKey(n.Repository.NameWithOwner, n.Number),
+		Summary: n.Title,
+		Status:  status,
+		Done:    n.State == "CLOSED",
+		Updated: n.UpdatedAt,
+	}
 }
 
 func (n ghPRNode) pr(cfg *Config, repo string) PR {
@@ -155,7 +191,8 @@ type prRef struct {
 func refOf(repo string, number int) prRef { return prRef{strings.ToLower(repo), number} }
 
 // withoutTaskPRs keeps every row while login is unknown, since ReviewRequested can't be trusted then, and keeps
-// the row for a draft that requests you by name, since a draft's stage never shows the request.
+// the row for a draft that requests you by name, since a draft's stage never shows the request. A review session
+// keeps its row unless the task is a ticketless PR's, whose row shows that session.
 func withoutTaskPRs(links []PRLink, tasks []Task, login string) []PRLink {
 	if login == "" {
 		return links
@@ -163,10 +200,24 @@ func withoutTaskPRs(links []PRLink, tasks []Task, login string) []PRLink {
 	shown := map[prRef]bool{}
 	for _, t := range tasks {
 		if t.PR != nil && !(t.PR.Draft && t.PR.ReviewRequested) {
-			shown[refOf(t.PR.Repo, t.PR.Number)] = true
+			shown[refOf(t.PR.Repo, t.PR.Number)] = t.NoTicket
 		}
 	}
-	return slices.DeleteFunc(links, func(l PRLink) bool { return l.Review == nil && shown[refOf(l.Repo, l.Number)] })
+	return slices.DeleteFunc(links, func(l PRLink) bool {
+		noTicket, ok := shown[refOf(l.Repo, l.Number)]
+		return ok && (l.Review == nil || noTicket)
+	})
+}
+
+// withoutPRSessions drops leftovers that belong to a ticketless PR's task, which shows them instead.
+func withoutPRSessions(leftovers []PRLink, prs []PR) []PRLink {
+	ticketless := map[prRef]bool{}
+	for _, pr := range prs {
+		if pr.Key == "" {
+			ticketless[refOf(pr.Repo, pr.Number)] = true
+		}
+	}
+	return slices.DeleteFunc(leftovers, func(l PRLink) bool { return ticketless[refOf(l.Repo, l.Number)] })
 }
 
 func rollupCI(checks []ghCheck) CIState {
@@ -224,7 +275,8 @@ type PRLink struct {
 	State     string
 	UpdatedAt time.Time
 	Key       string
-	JiraURL   string
+	Tracker   string
+	TicketURL string
 
 	ReviewName string
 	Review     *Review
@@ -236,7 +288,7 @@ type PRLink struct {
 func (p *PRLink) setKey(cfg *Config, n ghPRNode) {
 	p.Key = cmp.Or(n.key(cfg), cfg.findKey(n.Body))
 	if p.Key != "" {
-		p.JiraURL = cfg.issueURL(p.Key)
+		p.Tracker, p.TicketURL = cfg.tracker(p.Key), cfg.issueURL(p.Key)
 	}
 }
 
@@ -342,23 +394,27 @@ const (
 	prOpen prKind = iota
 	prMerged
 	prLink
+	issueKind
 )
 
 // One fragment per kind keeps CI and review requests off searches that never show them.
-type prFragment struct{ name, fields string }
+type prFragment struct{ name, on, fields string }
 
 func (f prFragment) text() string {
-	return "fragment " + f.name + " on PullRequest { " + f.fields + " }"
+	return "fragment " + f.name + " on " + f.on + " { " + f.fields + " }"
 }
 
+const closingRefs = `closingIssuesReferences(first: 5) { nodes { number repository { nameWithOwner } } }`
+
 var prFragments = [...]prFragment{
-	prOpen: {"openPR", `number title url body headRefName headRefOid state isDraft reviewDecision updatedAt mergedAt
-  repository { nameWithOwner } author { login }
+	prOpen: {"openPR", "PullRequest", `number title url body headRefName headRefOid state isDraft reviewDecision updatedAt mergedAt
+  repository { nameWithOwner } author { login } ` + closingRefs + `
   reviewRequests(first: 50) { nodes { requestedReviewer { __typename ... on User { login } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { pageInfo { hasNextPage } nodes {
     __typename ... on CheckRun { status conclusion } ... on StatusContext { state } } } } } } }`},
-	prMerged: {"mergedPR", `number title url headRefName headRefOid state isDraft reviewDecision updatedAt mergedAt repository { nameWithOwner }`},
-	prLink:   {"linkPR", `number title url body headRefName isDraft updatedAt state repository { nameWithOwner } author { login }`},
+	prMerged:  {"mergedPR", "PullRequest", `number title url headRefName headRefOid state isDraft reviewDecision updatedAt mergedAt repository { nameWithOwner } ` + closingRefs},
+	prLink:    {"linkPR", "PullRequest", `number title url body headRefName isDraft updatedAt state repository { nameWithOwner } author { login } ` + closingRefs},
+	issueKind: {"issue", "Issue", `number title url state stateReason updatedAt repository { nameWithOwner }`},
 }
 
 type prSearch struct {
@@ -374,6 +430,9 @@ const (
 	searchAssignedMerged
 	searchRequested
 	searchReviewed
+	// The issue searches come last and only with a repo that has issue_key, so the others keep their indexes.
+	searchIssuesOpen
+	searchIssuesClosed
 )
 
 // GitHub search returns at most 1000 results per query.
@@ -382,7 +441,7 @@ const searchMax = 1000
 func prSearches(cfg *Config, now time.Time) []prSearch {
 	merged := " merged:>=" + now.AddDate(0, 0, -max(cfg.DoneDays, cfg.MergedPRDays)).Format("2006-01-02")
 	assigned := cfg.assignedSearch()
-	return []prSearch{
+	searches := []prSearch{
 		searchMineOpen:       {"is:pr is:open author:@me", searchMax, prOpen},
 		searchAssignedOpen:   {"is:pr is:open " + assigned, searchMax, prOpen},
 		searchMineMerged:     {"is:pr is:merged author:@me" + merged, searchMax, prMerged},
@@ -391,6 +450,14 @@ func prSearches(cfg *Config, now time.Time) []prSearch {
 		// GitHub drops a review request once you submit a review, so reviewed-by covers PRs you have already looked at.
 		searchReviewed: {"is:pr is:open reviewed-by:@me -author:@me", 100, prLink},
 	}
+	if repos := cfg.issueRepoQualifiers(); repos != "" {
+		closed := " closed:>=" + now.AddDate(0, 0, -cfg.DoneDays).Format("2006-01-02")
+		searches = append(searches,
+			prSearch{"is:issue is:open " + cfg.issueQuery() + " " + repos, searchMax, issueKind},
+			prSearch{"is:issue is:closed " + cfg.issueQuery() + " " + repos + closed, searchMax, issueKind},
+		)
+	}
+	return searches
 }
 
 type pageRequest struct {
@@ -441,6 +508,7 @@ func ghGraphQL(ctx context.Context, query string, vars map[string]string) ([]byt
 type graphQLResponse struct {
 	Data   map[string]json.RawMessage `json:"data"`
 	Errors []struct {
+		Type    string `json:"type"`
 		Message string `json:"message"`
 	} `json:"errors"`
 }
@@ -451,10 +519,10 @@ func (r graphQLResponse) field(name string) (json.RawMessage, bool) {
 	return raw, ok && string(raw) != "null"
 }
 
-func (r graphQLResponse) errs() error {
+func (r graphQLResponse) errs(skipTypes ...string) error {
 	var msgs []string
 	for _, e := range r.Errors {
-		if !slices.Contains(msgs, e.Message) {
+		if !slices.Contains(skipTypes, e.Type) && !slices.Contains(msgs, e.Message) {
 			msgs = append(msgs, e.Message)
 		}
 	}
@@ -706,6 +774,8 @@ func (b *Board) pauseAfter(ctx context.Context, err error, rate ghRate, now time
 type ghResult struct {
 	prs             []PR
 	reviews, others []PRLink
+	tickets         map[string]Ticket
+	resolved        map[string]bool
 }
 
 // githubResult keeps task PRs to the configured repos, named as the config names them, since sessions and
@@ -741,6 +811,28 @@ func githubResult(cfg *Config, login string, found [][]ghPRNode) ghResult {
 			res.prs = append(res.prs, pr)
 		}
 	}
+	res.tickets, res.resolved = map[string]Ticket{}, map[string]bool{}
+	for _, i := range []int{searchIssuesOpen, searchIssuesClosed} {
+		if i >= len(found) {
+			continue
+		}
+		for _, n := range found[i] {
+			is := n.ticket(cfg)
+			if is.Key == "" {
+				continue
+			}
+			// Either search can hold an older copy that fell back, as with PRs.
+			if prev, ok := res.tickets[is.Key]; ok && !is.Updated.After(prev.Updated) {
+				continue
+			}
+			res.tickets[is.Key] = is
+		}
+	}
+	for key, is := range res.tickets {
+		if is.Done {
+			res.resolved[key] = true
+		}
+	}
 	res.reviews, res.others = splitPRLinks(cfg, mergePRLinks(cfg, [3][]ghPRNode{
 		RoleRequested: found[searchRequested],
 		RoleAuthor:    found[searchMineOpen],
@@ -749,35 +841,82 @@ func githubResult(cfg *Config, login string, found [][]ghPRNode) ghResult {
 	return res
 }
 
-func viewPRs(ctx context.Context, post graphQLFunc, cfg *Config, links []PRLink) (views map[string]PRLink, gone map[string]bool, err error) {
+type ghViews struct {
+	prs     map[string]PRLink
+	gonePRs map[string]bool
+	tickets map[string]Ticket
+	missing map[string]bool
+}
+
+// viewGitHub looks up review checkouts' PRs and issue keys the searches didn't return, in one request.
+func viewGitHub(ctx context.Context, post graphQLFunc, cfg *Config, links []PRLink, keys []string) (ghViews, error) {
 	var params, fields []string
 	vars := map[string]string{}
-	for i, l := range links {
-		owner, name, _ := strings.Cut(l.Repo, "/")
-		o, n := fmt.Sprintf("o%d", i), fmt.Sprintf("n%d", i)
+	repoVars := func(alias, repo string) (string, string) {
+		owner, name, _ := strings.Cut(repo, "/")
+		o, n := "o"+alias, "n"+alias
 		vars[o], vars[n] = owner, name
 		params = append(params, "$"+o+": String!", "$"+n+": String!")
-		fields = append(fields, fmt.Sprintf("v%d: repository(owner: $%s, name: $%s) { pullRequest(number: %d) { ...%s } }", i, o, n, l.Number, prFragments[prLink].name))
+		return o, n
 	}
-	query := "query(" + strings.Join(params, ", ") + ") {\n" + strings.Join(fields, "\n") + " }\n" + prFragments[prLink].text()
-	resp, err := postGraphQL(ctx, post, query, vars)
-	views, gone = map[string]PRLink{}, map[string]bool{}
+	var used []prKind
 	for i, l := range links {
-		raw, answered := resp.Data[fmt.Sprintf("v%d", i)]
-		var repo struct {
-			PullRequest *ghPRNode `json:"pullRequest"`
-		}
-		if !answered || json.Unmarshal(raw, &repo) != nil {
-			continue
-		}
-		if repo.PullRequest == nil {
-			gone[l.URL] = true
-			continue
-		}
-		v := repo.PullRequest
-		l.Title, l.URL, l.State, l.Author, l.UpdatedAt = v.Title, v.URL, v.State, v.Author.Login, v.UpdatedAt
-		l.setKey(cfg, *v)
-		views[links[i].URL] = l
+		alias := fmt.Sprintf("v%d", i)
+		o, n := repoVars(alias, l.Repo)
+		fields = append(fields, fmt.Sprintf("%s: repository(owner: $%s, name: $%s) { pullRequest(number: %d) { ...%s } }", alias, o, n, l.Number, prFragments[prLink].name))
+		used = []prKind{prLink}
 	}
-	return views, gone, err
+	for i, key := range keys {
+		repo, number, _ := cfg.issueRepo(key)
+		alias := fmt.Sprintf("i%d", i)
+		o, n := repoVars(alias, repo)
+		fields = append(fields, fmt.Sprintf("%s: repository(owner: $%s, name: $%s) { issue(number: %d) { ...%s } }", alias, o, n, number, prFragments[issueKind].name))
+	}
+	if len(keys) > 0 {
+		used = append(used, issueKind)
+	}
+	query := "query(" + strings.Join(params, ", ") + ") {\n" + strings.Join(fields, "\n") + " }"
+	for _, kind := range used {
+		query += "\n" + prFragments[kind].text()
+	}
+	resp, err := postGraphQL(ctx, post, query, vars)
+	if resp.Data != nil {
+		// What GitHub can't find is reported below as gone or missing, not as an error.
+		err = resp.errs("NOT_FOUND")
+	}
+	v := ghViews{prs: map[string]PRLink{}, gonePRs: map[string]bool{}, tickets: map[string]Ticket{}, missing: map[string]bool{}}
+	// A repository or item GitHub can't resolve comes back as null, which means it is gone.
+	lookup := func(alias, field string) (*ghPRNode, bool) {
+		raw, answered := resp.Data[alias]
+		var repo map[string]*ghPRNode
+		if !answered || json.Unmarshal(raw, &repo) != nil {
+			return nil, false
+		}
+		return repo[field], true
+	}
+	for i, l := range links {
+		n, answered := lookup(fmt.Sprintf("v%d", i), "pullRequest")
+		switch {
+		case !answered:
+		case n == nil:
+			v.gonePRs[l.URL] = true
+		default:
+			l.Title, l.URL, l.State, l.Author, l.UpdatedAt = n.Title, n.URL, n.State, n.Author.Login, n.UpdatedAt
+			l.setKey(cfg, *n)
+			v.prs[links[i].URL] = l
+		}
+	}
+	for i, key := range keys {
+		n, answered := lookup(fmt.Sprintf("i%d", i), "issue")
+		switch {
+		case !answered:
+		case n == nil:
+			v.missing[key] = true
+		default:
+			is := n.ticket(cfg)
+			is.Key = key
+			v.tickets[key] = is
+		}
+	}
+	return v, err
 }

@@ -19,9 +19,11 @@ type StartMode string
 
 const (
 	StartResume StartMode = "resume"
-	StartBranch StartMode = "branch"
-	StartPR     StartMode = "pr"
-	StartNew    StartMode = "new"
+	// StartRestore re-adds a worktree whose folder was deleted, at the same path so the agent can resume there.
+	StartRestore StartMode = "restore"
+	StartBranch  StartMode = "branch"
+	StartPR      StartMode = "pr"
+	StartNew     StartMode = "new"
 )
 
 type StartPlan struct {
@@ -72,7 +74,18 @@ func localRepos(cfg *Config) []RepoConfig {
 // branches maps repo names to their local branches, newest first.
 func startPlan(cfg *Config, t Task, branches map[string][]string) (StartPlan, error) {
 	if wt := t.Worktree; wt != nil {
-		return StartPlan{Mode: StartResume, Repo: wt.Repo, Path: wt.Path, Branch: wt.Branch}, nil
+		mode := StartResume
+		if wt.Missing {
+			mode = StartRestore
+		}
+		return StartPlan{Mode: mode, Repo: wt.Repo, Path: wt.Path, Branch: wt.Branch}, nil
+	}
+	if t.NoTicket {
+		r, ok := cfg.repo(t.PR.Repo)
+		if !ok || r.Path == "" || t.PR.State != "OPEN" {
+			return StartPlan{}, fmt.Errorf("%s is not an open PR in a repo with a local checkout", t.DisplayKey())
+		}
+		return StartPlan{Mode: StartPR, Repo: r.Name, Path: worktreePath(cfg, r, "pr"+strconv.Itoa(t.PR.Number)), Branch: t.PR.Branch, PR: t.PR.Number}, nil
 	}
 	repos := localRepos(cfg)
 	if len(repos) == 0 {
@@ -179,8 +192,20 @@ func listBranches(ctx context.Context, cfg *Config) (map[string][]string, error)
 
 // liveTask replaces a task's session and worktree with what exists now, since the snapshot can be minutes old.
 func liveTask(ctx context.Context, cfg *Config, t Task) (Task, error) {
+	t.Session, t.Worktree = nil, nil
+	if t.NoTicket {
+		r, ok := cfg.repo(t.PR.Repo)
+		if !ok || r.Path == "" {
+			return t, fmt.Errorf("%s has no local checkout", t.PR.Repo)
+		}
+		wts, err := listWorktrees(ctx, cfg, r)
+		if err != nil {
+			return t, fmt.Errorf("%s worktrees: %w", r.Name, err)
+		}
+		t.attachPRSession(wts, listWindows(ctx, cfg))
+		return t, nil
+	}
 	sessions := ticketSessions(listWindows(ctx, cfg))
-	t.Session = nil
 	for i := range sessions {
 		if sessions[i].Key == t.Key {
 			t.Session = &sessions[i]
@@ -202,14 +227,17 @@ func liveTask(ctx context.Context, cfg *Config, t Task) (Task, error) {
 	return t, nil
 }
 
-func startSession(ctx context.Context, cfg *Config, key string, p StartPlan) (string, error) {
+func startSession(ctx context.Context, cfg *Config, t Task, p StartPlan) (string, error) {
 	if p.Mode != StartResume {
 		if err := createWorktree(ctx, cfg, p); err != nil {
 			return "", err
 		}
 	}
-	command := cfg.agent(p.Mode == StartResume && canResume(cfg, p.Path))
-	return openWindow(ctx, cfg, key, p.Path, strings.ReplaceAll(command, "{key}", key))
+	resume := (p.Mode == StartResume || p.Mode == StartRestore) && canResume(cfg, p.Path)
+	if t.NoTicket {
+		return openWindow(ctx, cfg, t.PRSession, p.Path, keylessCommand(cfg, resume))
+	}
+	return openWindow(ctx, cfg, t.Key, p.Path, strings.ReplaceAll(cfg.agent(resume), "{key}", t.Key))
 }
 
 // canResume reports whether the resume command has something to resume in dir. claude --continue fails
@@ -256,17 +284,12 @@ func createWorktree(ctx context.Context, cfg *Config, p StartPlan) error {
 		return fmt.Errorf("unknown repo %s", p.Repo)
 	}
 	dir := r.Dir()
-	if _, err := os.Lstat(p.Path); err == nil {
-		return fmt.Errorf("%s already exists", p.Path)
-	}
-	parent := filepath.Dir(p.Path)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return err
-	}
-	if err := ensureLinks(parent, cfg.WorktreeLinks); err != nil {
+	if err := prepareWorktreeDir(cfg, p.Path); err != nil {
 		return err
 	}
 	switch p.Mode {
+	case StartRestore:
+		return restoreWorktree(ctx, r, p.Path, p.Branch)
 	case StartBranch:
 		_, err := runCmd(ctx, dir, "git", "worktree", "add", p.Path, p.Branch)
 		return err
@@ -296,6 +319,29 @@ func createWorktree(ctx context.Context, cfg *Config, p StartPlan) error {
 		return err
 	}
 	return fmt.Errorf("unknown start mode %q", p.Mode)
+}
+
+func prepareWorktreeDir(cfg *Config, path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("%s already exists", path)
+	}
+	parent := filepath.Dir(path)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	return ensureLinks(parent, cfg.WorktreeLinks)
+}
+
+// restoreWorktree drops git's record of a deleted worktree, which blocks adding one at its path, and adds it again.
+func restoreWorktree(ctx context.Context, r RepoConfig, path, branch string) error {
+	if branch == "" {
+		return fmt.Errorf("%s was deleted and had no branch to restore; clean it up instead", path)
+	}
+	if _, err := runCmd(ctx, r.Dir(), "git", "worktree", "remove", path); err != nil {
+		return err
+	}
+	_, err := runCmd(ctx, r.Dir(), "git", "worktree", "add", path, branch)
+	return err
 }
 
 func baseRef(ctx context.Context, r RepoConfig) (string, error) {
@@ -337,6 +383,7 @@ func openWindow(ctx context.Context, cfg *Config, key, dir, command string) (str
 const (
 	linkedMark  = "@taskboard"
 	linkedGrace = 2 * time.Minute
+	repoMark    = "@taskboard_repo"
 )
 
 // openLinked creates a linked session showing target's window for one terminal to attach to. A detached
@@ -419,16 +466,26 @@ func removalCheck(status, unpushed []byte, head string, pr *PR) Removal {
 	return r
 }
 
-func checkWorktree(ctx context.Context, wt Worktree, pr *PR) (Removal, error) {
-	status, err := runCmd(ctx, wt.Path, "git", "status", "--porcelain")
+func checkWorktree(ctx context.Context, r RepoConfig, wt Worktree, pr *PR) (Removal, error) {
+	dir, rev := wt.Path, "HEAD"
+	var status []byte
+	if wt.Missing {
+		// The files are gone, so only the branch's commits are left to lose.
+		if wt.Branch == "" {
+			return Removal{}, nil
+		}
+		dir, rev = r.Dir(), "refs/heads/"+wt.Branch
+	} else {
+		var err error
+		if status, err = runCmd(ctx, dir, "git", "status", "--porcelain"); err != nil {
+			return Removal{}, err
+		}
+	}
+	head, err := runCmd(ctx, dir, "git", "rev-parse", rev)
 	if err != nil {
 		return Removal{}, err
 	}
-	head, err := runCmd(ctx, wt.Path, "git", "rev-parse", "HEAD")
-	if err != nil {
-		return Removal{}, err
-	}
-	unpushed, err := runCmd(ctx, wt.Path, "git", "log", "--format=%h %s", "HEAD", "--not", "--remotes")
+	unpushed, err := runCmd(ctx, dir, "git", "log", "--format=%h %s", rev, "--not", "--remotes")
 	if err != nil {
 		return Removal{}, err
 	}
@@ -462,7 +519,7 @@ func removeWorktree(ctx context.Context, cfg *Config, wt *Worktree, sess *Sessio
 			return rm, r, fmt.Errorf("unknown repo %s", wt.Repo)
 		}
 		var err error
-		if rm, err = checkWorktree(ctx, *wt, pr); err != nil {
+		if rm, err = checkWorktree(ctx, r, *wt, pr); err != nil {
 			return rm, r, err
 		}
 		if !rm.Clean() && !force {
@@ -652,15 +709,18 @@ func startReview(ctx context.Context, cfg *Config, l PRLink) (string, error) {
 	resume := l.Review != nil && l.Review.Worktree != nil
 	dir := worktreePath(cfg, r, "pr"+strconv.Itoa(l.Number))
 	if resume {
-		dir = l.Review.Worktree.Path
+		wt := l.Review.Worktree
+		dir = wt.Path
+		if wt.Missing {
+			if err := prepareWorktreeDir(cfg, dir); err != nil {
+				return "", err
+			}
+			if err := restoreWorktree(ctx, r, dir, wt.Branch); err != nil {
+				return "", err
+			}
+		}
 	} else {
-		if _, err := os.Lstat(dir); err == nil {
-			return "", fmt.Errorf("%s already exists", dir)
-		}
-		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
-			return "", err
-		}
-		if err := ensureLinks(filepath.Dir(dir), cfg.WorktreeLinks); err != nil {
+		if err := prepareWorktreeDir(cfg, dir); err != nil {
 			return "", err
 		}
 		if err := fetchReviewRef(ctx, r, l.Number); err != nil {
@@ -675,11 +735,11 @@ func startReview(ctx context.Context, cfg *Config, l PRLink) (string, error) {
 			return "", err
 		}
 	}
-	return openWindow(ctx, cfg, name, dir, reviewCommand(cfg, resume && canResume(cfg, dir)))
+	return openWindow(ctx, cfg, name, dir, keylessCommand(cfg, resume && canResume(cfg, dir)))
 }
 
-// Reviews have no ticket, so {key} is dropped; the user types the review prompt themselves.
-func reviewCommand(cfg *Config, resume bool) string {
+// Reviews, ticketless PRs and repo sessions have no ticket, so {key} is dropped; the user types the prompt themselves.
+func keylessCommand(cfg *Config, resume bool) string {
 	return strings.ReplaceAll(cfg.agent(resume), "{key}", "")
 }
 
@@ -713,4 +773,73 @@ func cleanupReview(ctx context.Context, cfg *Config, l PRLink, force bool) (Remo
 	}
 	_, err = runCmd(ctx, r.Dir(), "git", "update-ref", "-d", reviewRef(r, l.Number))
 	return rm, err
+}
+
+// repoSession plans a repo session's worktree and returns its window name. Names a ticket or review would
+// claim are refused, since the board would join the window to that row instead.
+func repoSession(cfg *Config, r RepoConfig, name string) (StartPlan, string, error) {
+	if name == "" {
+		return StartPlan{}, "", errors.New("a name is required")
+	}
+	if len(name) > maxBranchLen {
+		return StartPlan{}, "", fmt.Errorf("the name must be at most %d characters", maxBranchLen)
+	}
+	for i, c := range name {
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || i > 0 && strings.ContainsRune("._-", c)) {
+			return StartPlan{}, "", fmt.Errorf("invalid name %q: use letters, digits, '.', '_' and '-', starting with a letter or digit", name)
+		}
+	}
+	if key := cfg.findKey(name); key != "" {
+		return StartPlan{}, "", fmt.Errorf("the name contains %s; start it from that ticket's row instead", key)
+	}
+	window := checkoutName(r) + "-" + name
+	if _, ok := parseReviewName(r, window); ok {
+		return StartPlan{}, "", fmt.Errorf("%s is the name of a PR review session; choose another", window)
+	}
+	return StartPlan{Mode: StartNew, Repo: r.Name, Path: worktreePath(cfg, r, name), Branch: name}, window, nil
+}
+
+func repoSessionName(now time.Time) string { return "wip-" + now.Format("0102-1504") }
+
+func startRepoSession(ctx context.Context, cfg *Config, p StartPlan, window string) (string, error) {
+	if err := createWorktree(ctx, cfg, p); err != nil {
+		return "", err
+	}
+	target, err := openWindow(ctx, cfg, window, p.Path, keylessCommand(cfg, false))
+	if target == "" {
+		return "", err
+	}
+	if _, merr := runCmd(ctx, "", "tmux", "set-option", "-w", "-t", target, repoMark, p.Repo); merr != nil && err == nil {
+		err = merr
+	}
+	return target, err
+}
+
+type RepoRow struct {
+	Name     string
+	Checkout string
+	Windows  []Session
+}
+
+func repoRows(cfg *Config, windows []Session) []RepoRow {
+	var rows []RepoRow
+	for _, r := range localRepos(cfg) {
+		row := RepoRow{Name: r.Name, Checkout: checkoutName(r)}
+		for _, w := range windows {
+			if w.Repo != "" && strings.EqualFold(w.Repo, r.Name) {
+				row.Windows = append(row.Windows, w)
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func liveRepoWindow(ctx context.Context, cfg *Config, name string) (Session, bool) {
+	for _, w := range listWindows(ctx, cfg) {
+		if w.Repo != "" && w.Name == name {
+			return w, true
+		}
+	}
+	return Session{}, false
 }
