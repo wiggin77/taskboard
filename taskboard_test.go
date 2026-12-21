@@ -725,6 +725,32 @@ func TestParseWorktrees(t *testing.T) {
 	}
 }
 
+func TestListWorktreesKeys(t *testing.T) {
+	cfg, r := localConfig(t)
+	path := func(suffix string) string { return worktreePath(cfg, r, suffix) }
+	l := &fakeLocal{worktrees: []fakeWorktree{
+		{path: r.Path, branch: "master"},
+		{path: path("MM-1"), branch: "MM-1-fix"},
+		{path: path("MM-2"), branch: "cursor/bc-1234"},
+		{path: path("MM-3"), branch: "MM-4-other"},
+		{path: path("MM-5-extra"), branch: "spike"},
+		{path: path("pr7"), branch: "fix-import"},
+		{path: filepath.Join(t.TempDir(), "elsewhere-MM-6"), branch: "fix"},
+	}}
+	fakeCommands(t, l.handle)
+	wts, err := listWorktrees(t.Context(), cfg, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, wt := range wts {
+		got = append(got, wt.Key)
+	}
+	if want := []string{"", "MM-1", "MM-2", "MM-4", "", "", ""}; !slices.Equal(got, want) {
+		t.Errorf("keys = %q, want %q: a branch without a key falls back to the ticket's folder name", got, want)
+	}
+}
+
 func TestPlanStatus(t *testing.T) {
 	cases := map[string]string{
 		"---\nstatus: approved\n---\n# Plan":       "approved",

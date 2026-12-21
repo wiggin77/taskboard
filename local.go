@@ -103,9 +103,22 @@ func listWorktrees(ctx context.Context, cfg *Config, repo RepoConfig) ([]Worktre
 	wts := parseWorktrees(out)
 	for i := range wts {
 		wts[i].Repo = repo.Name
-		wts[i].Key = cfg.findKey(wts[i].Branch)
+		wts[i].Key = worktreeKey(cfg, repo, wts[i])
 	}
 	return wts, nil
+}
+
+// worktreeKey falls back to the folder name startPlan gives a ticket's worktree, since gh pr checkout
+// leaves it on the PR's branch, which need not name the ticket.
+func worktreeKey(cfg *Config, repo RepoConfig, wt Worktree) string {
+	if key := cfg.findKey(wt.Branch); key != "" || wt.Main {
+		return key
+	}
+	suffix, ok := strings.CutPrefix(filepath.Base(wt.Path), checkoutName(repo)+"-")
+	if key := cfg.findKey(suffix); ok && strings.EqualFold(key, suffix) {
+		return key
+	}
+	return ""
 }
 
 func parseWorktrees(out []byte) []Worktree {
